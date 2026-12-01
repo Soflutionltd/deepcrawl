@@ -10,7 +10,7 @@ use serde_json::json;
 use support::{Client, SERVER};
 
 #[test]
-fn the_server_introduces_itself_and_lists_its_eight_tools() {
+fn the_server_introduces_itself_and_lists_its_nine_tools() {
     let mut client = Client::start();
     let listed = client.request("tools/list", json!({}));
     let mut names: Vec<&str> = listed["result"]["tools"]
@@ -30,7 +30,8 @@ fn the_server_introduces_itself_and_lists_its_eight_tools() {
             "deepcrawl_interact",
             "deepcrawl_map",
             "deepcrawl_scrape",
-            "deepcrawl_screenshot"
+            "deepcrawl_screenshot",
+            "deepcrawl_search"
         ]
     );
     // The clone writes files and interact acts on pages: a host shows the others as safe to call.
@@ -183,6 +184,29 @@ fn the_server_stops_when_it_is_asked_to() {
         assert!(stopped_by_itself, "{signal}: the server did not stop");
         // Ended by its own code, not by the default effect of the signal.
         assert!(exit.success(), "{signal}: the server ended with {exit}");
+    }
+}
+
+#[test]
+fn a_search_that_cannot_be_asked_is_refused_before_any_engine_is() {
+    let mut client = Client::start();
+    for (arguments, said) in [
+        (
+            json!({ "query": "   " }),
+            "query must be between 1 and 400 characters long",
+        ),
+        (
+            json!({ "query": "rust", "maxResults": 50 }),
+            "maxResults must be between 1 and 10",
+        ),
+        (
+            json!({ "query": "rust", "market": "france" }),
+            "market must look like",
+        ),
+    ] {
+        let answer = client.call("deepcrawl_search", arguments.clone());
+        assert!(answer.is_error, "{arguments}: {}", answer.text);
+        assert!(answer.text.contains(said), "{arguments}: {}", answer.text);
     }
 }
 

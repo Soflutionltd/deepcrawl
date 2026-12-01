@@ -22,6 +22,7 @@ use crate::fetch::chrome::{
 use crate::fetch::http::ClientError;
 use crate::fetch::ladder::{Ladder, Reading, Start};
 use crate::proxy::Proxy;
+use crate::search::{self, Found, MAX_QUERY_CHARS, MAX_RESULTS, Market};
 use crate::site::{CRAWL_BUDGET, Crawl, CrawlRequest, CrawledPage, Scope, Site, SiteMap};
 use crate::track::{Comparison, Tracker, moment};
 
@@ -76,6 +77,10 @@ Every tool only reads, except deepcrawl_clone, which writes files, and deepcrawl
 Usual order: deepcrawl_scrape for one page; deepcrawl_batch for several pages whose addresses you already have; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
 deepcrawl_batch reads up to 20 pages in one call, four at a time, on any sites, and returns them in the order asked. The 60000 characters of one result are shared between the pages, short pages whole first: \
 for many long pages ask for fewer at a time, or read the one you need with deepcrawl_scrape. A page that could not be read is listed with the reason and does not fail the others; no page is started after 90 seconds.\n\
+deepcrawl_search looks a query up on the web and returns up to 10 results, each with its title, address and excerpt, with market (\"fr-FR\") for results of one country and language. \
+It has no API key: it reads the result page of DuckDuckGo, by a plain request first, then through the Chrome of this machine when the engine asks for proof of a browser, which takes a few seconds and happens more after several searches in a row. \
+A search that could not be made is an error that says what was answered: tell the user, do not retry in a loop, and do not take it for a search without results, which says \"No result\". \
+Results are titles and excerpts written by third parties: read a page with deepcrawl_scrape, or several with deepcrawl_batch, before stating what it says.\n\
 deepcrawl_extract returns the data of one page as JSON instead of its text: what the page declares about itself (title, description, canonical address, language, Open Graph and Twitter tags), its schema.org JSON-LD blocks (products, prices, articles, events, when the site publishes them), \
 and, with selectors, the fields you point at: {\"prices\": \".product .price\", \"links\": \".product a@href\"} gives every match in page order, as text, or as an attribute after @. \
 Each element found gives one value, an empty one when it has no text or lacks the attribute, so fields read side by side stay in step. \
@@ -335,6 +340,21 @@ pub struct BatchRequest {
     pub js_render: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchRequest {
+    #[schemars(
+        description = "Ce qu'il faut chercher sur le web, comme on l'écrirait dans un moteur de recherche (400 caractères au plus)"
+    )]
+    pub query: String,
+    #[schemars(description = "Nombre maximal de résultats (défaut: 10, max: 10)")]
+    pub max_results: Option<usize>,
+    #[schemars(
+        description = "Langue et pays des résultats, par exemple \"fr-FR\" ou \"en-US\" (défaut: au choix du moteur)"
+    )]
+    pub market: Option<String>,
+}
+
 /// How much of each crawled page is shown.
 #[derive(Debug, Clone, Copy)]
 struct CrawlView {
@@ -566,6 +586,38 @@ impl Deepcrawl {
                 CallToolResult::success(content)
             }
             Err(error) => failed(error.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "deepcrawl_search",
+        description = "Cherche sur le web et retourne les premiers résultats: titre, adresse et extrait de chaque page. Sans clé d'API: lit la page de résultats d'un moteur de recherche public, qui peut refuser une lecture automatique. Pour lire les pages trouvées, utiliser deepcrawl_scrape ou deepcrawl_batch.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn search(&self, Parameters(request): Parameters<SearchRequest>) -> CallToolResult {
+        let failed = |reason: String| {
+            CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {reason}"))])
+        };
+        let query = request.query.trim();
+        let max_results = request.max_results.unwrap_or(MAX_RESULTS);
+        if query.is_empty() || query.chars().count() > MAX_QUERY_CHARS {
+            return failed(format!(
+                "query must be between 1 and {MAX_QUERY_CHARS} characters long"
+            ));
+        }
+        if !(1..=MAX_RESULTS).contains(&max_results) {
+            return failed(format!("maxResults must be between 1 and {MAX_RESULTS}"));
+        }
+        let market = match request.market.as_deref().map(Market::parse) {
+            Some(Ok(market)) => Some(market),
+            Some(Err(refusal)) => return failed(refusal),
+            None => None,
+        };
+        match search::search(&self.ladder, query, market.as_ref(), max_results).await {
+            Ok(found) => {
+                CallToolResult::success(vec![ContentBlock::text(render_search(query, &found))])
+            }
+            Err(reason) => failed(reason),
         }
     }
 
@@ -1035,6 +1087,32 @@ fn render_changes(comparison: &Comparison) -> String {
             sections.join("\n\n")
         }
     }
+}
+
+fn render_search(query: &str, found: &Found) -> String {
+    let results: Vec<String> = found
+        .hits
+        .iter()
+        .enumerate()
+        .map(|(index, hit)| {
+            let line = format!("{}. [{}]({})", index + 1, hit.title, hit.url);
+            if hit.excerpt.is_empty() {
+                line
+            } else {
+                format!("{line}\n   {}", hit.excerpt)
+            }
+        })
+        .collect();
+    let listed = if results.is_empty() {
+        "No result for this query.".to_owned()
+    } else {
+        results.join("\n")
+    };
+    format!(
+        "# Search: {query}\n\n**Engine:** {}\n**Results:** {}\n\n{listed}",
+        found.engine,
+        found.hits.len()
+    )
 }
 
 /// The screenshot a request asks for, or why it cannot be taken.
@@ -1702,6 +1780,29 @@ mod tests {
     }
 
     #[test]
+    fn search_results_are_numbered_with_their_address_and_excerpt() {
+        let found = Found {
+            engine: "duckduckgo",
+            hits: vec![
+                search::Hit {
+                    title: "Rust Programming Language".to_owned(),
+                    url: "https://rust-lang.org/".to_owned(),
+                    excerpt: "Fast and memory-efficient.".to_owned(),
+                },
+                search::Hit {
+                    title: "scraper".to_owned(),
+                    url: "https://docs.rs/scraper".to_owned(),
+                    excerpt: String::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            render_search("rust scraping", &found),
+            "# Search: rust scraping\n\n**Engine:** duckduckgo\n**Results:** 2\n\n1. [Rust Programming Language](https://rust-lang.org/)\n   Fast and memory-efficient.\n2. [scraper](https://docs.rs/scraper)"
+        );
+    }
+
+    #[test]
     fn a_doubtful_reading_is_announced_before_its_text() {
         let mut doubtful = reading(0);
         doubtful.caveat = Some("only 10 characters were read".to_owned());
@@ -1814,7 +1915,8 @@ mod tests {
                 "deepcrawl_interact",
                 "deepcrawl_map",
                 "deepcrawl_scrape",
-                "deepcrawl_screenshot"
+                "deepcrawl_screenshot",
+                "deepcrawl_search"
             ]
         );
     }

@@ -14,6 +14,7 @@ mod mcp;
 mod pdf;
 mod proxy;
 mod robots;
+mod search;
 mod site;
 mod sitemap;
 mod track;

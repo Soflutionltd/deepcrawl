@@ -9,7 +9,7 @@ use super::http::{ClientError, Fetched, HttpFetcher};
 use super::moli::MoliFetcher;
 use super::{Engine, EngineError};
 use crate::extract::{ExtractOptions, Extracted, extract};
-use crate::guard::{AddressPolicy, GuardError, check_host, parse_url};
+use crate::guard::{AddressPolicy, GuardError, check_host, check_url, parse_url};
 use crate::pdf::{PdfError, PdfReader};
 use crate::proxy::Proxy;
 
@@ -369,6 +369,23 @@ impl Ladder {
                 url: url.into(),
                 attempts: format!("{}: {error}", Engine::Chrome),
             }),
+        }
+    }
+
+    /// The HTML of a page as Chrome loads it, with no engine tried before: for the pages
+    /// known to turn away everything that is not a browser.
+    pub async fn chrome_html(&self, url: &Url) -> Result<String, String> {
+        check_url(url, self.policy).map_err(|refusal| refusal.to_string())?;
+        check_host(url, self.policy)
+            .await
+            .map_err(|refusal| refusal.to_string())?;
+        match &self.chrome {
+            Some(chrome) => chrome
+                .fetch(url)
+                .await
+                .map(|page| page.html)
+                .map_err(|error| error.to_string()),
+            None => Err("turned off".to_owned()),
         }
     }
 
