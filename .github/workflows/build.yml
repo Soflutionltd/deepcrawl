@@ -28,7 +28,9 @@ jobs:
             runner: macos-latest
             shipped: true
           - target: x86_64-apple-darwin
-            runner: macos-latest
+            # An Intel machine: on Apple Silicon the executable would only be tried through
+            # Rosetta, which is not how anyone runs it.
+            runner: macos-15-intel
             shipped: true
           - target: x86_64-unknown-linux-gnu
             # The oldest image available: the executable then runs on older systems too.
