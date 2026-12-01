@@ -6,6 +6,7 @@
 
 mod cache;
 mod clone;
+mod data;
 mod extract;
 mod fetch;
 mod guard;

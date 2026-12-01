@@ -8,11 +8,13 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cache::{Cache, RETENTION};
 use crate::clone::{CLONE_BUDGET, CloneReport, CloneRequest, clone_site};
+use crate::data::{self, PageData};
 use crate::extract::ExtractOptions;
 use crate::fetch::chrome::{
     DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_SHOT_HEIGHT, Screenshot, Shot, ShotFormat,
@@ -33,6 +35,14 @@ const DEFAULT_PAGE_EXCERPT: usize = 2_000;
 const DEFAULT_CACHE_MINUTES: u64 = 60;
 const LISTED_PAGE_IMAGES: usize = 10;
 const MAX_CLONE_DEPTH: usize = 3;
+/// The page is judged on all of its text; links and images are read by the data module.
+const DATA_OPTIONS: ExtractOptions = ExtractOptions {
+    main_content_only: false,
+    include_links: false,
+    include_images: false,
+};
+const JSON_LD_CUT: &str =
+    "JSON-LD blocks were left out to keep the result under the size a host accepts";
 const MIN_SHOT_SIDE: u32 = 320;
 const MAX_SHOT_WIDTH: u32 = 2560;
 /// What MCP hosts accept for one image, in base64 characters.
@@ -41,6 +51,9 @@ const MAX_IMAGE_CHARS: usize = 5_000_000;
 const INSTRUCTIONS: &str = "deepcrawl reads public web pages without an API key and returns them as markdown. \
 It sends no cookies and fills no forms, so it cannot read pages behind a login; use a browser tool for those.\n\
 Usual order: deepcrawl_scrape for one page; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
+deepcrawl_extract returns the data of one page as JSON instead of its text: what the page declares about itself (title, description, canonical address, language, Open Graph and Twitter tags), its schema.org JSON-LD blocks (products, prices, articles, events, when the site publishes them), \
+and, with selectors, the fields you point at: {\"prices\": \".product .price\", \"links\": \".product a@href\"} gives every match in page order, as text, or as an attribute after @. \
+Nothing is inferred: a field that matches nothing comes back empty. Read the page with deepcrawl_scrape first when you do not know its structure. 30 fields at most, 200 values per field.\n\
 deepcrawl_screenshot returns an image of the page as the Chrome installed on this machine displays it (1366 x 900 by default, or the whole page with fullPage, cut at 8000 pixels of height): \
 use it for what a page looks like (layout, design, charts), and deepcrawl_scrape for what it says. It needs Chrome and takes a few seconds. \
 width goes from 320 to 2560 pixels and height from 320 to 8000. An image over 5 MB once encoded is refused with what to ask for instead (format: \"jpeg\", a smaller width, or the window only).\n\
@@ -170,6 +183,21 @@ pub struct ScreenshotRequest {
     pub format: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractRequest {
+    #[schemars(description = "URL de la page à lire (http ou https, internet public)")]
+    pub url: String,
+    #[schemars(
+        description = "Champs à extraire: nom du champ → sélecteur CSS. Chaque champ retourne le texte de tous les éléments trouvés, dans l'ordre de la page. Terminer le sélecteur par @attribut pour copier un attribut, par exemple \"a.produit@href\". 30 champs au plus. Sans ce paramètre, seules les métadonnées et le JSON-LD de la page sont retournés"
+    )]
+    pub selectors: Option<BTreeMap<String, String>>,
+    #[schemars(
+        description = "Commencer directement par un moteur qui exécute le JavaScript, sans la requête simple (défaut: false)"
+    )]
+    pub js_render: Option<bool>,
+}
+
 /// How much of each crawled page is shown.
 #[derive(Debug, Clone, Copy)]
 struct CrawlView {
@@ -258,6 +286,41 @@ impl Deepcrawl {
         match self.ladder.read(&request.url, options, start).await {
             Ok(reading) => {
                 CallToolResult::success(vec![ContentBlock::text(render_scrape(&reading, window))])
+            }
+            Err(error) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
+            }
+        }
+    }
+
+    #[tool(
+        name = "deepcrawl_extract",
+        description = "Retourne en JSON les données d'une page web publique: ses métadonnées (titre, description, adresse canonique, langue, balises Open Graph et Twitter), ses blocs JSON-LD schema.org (produits, prix, articles, événements) et, avec selectors, les champs désignés par des sélecteurs CSS. Rien n'est déduit: chaque valeur est copiée de la page. Sans clé d'API.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn extract(&self, Parameters(request): Parameters<ExtractRequest>) -> CallToolResult {
+        let fields = match request.selectors.as_ref().map(data::parse_fields) {
+            Some(Ok(fields)) => Some(fields),
+            Some(Err(refusal)) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Erreur: {refusal}"
+                ))]);
+            }
+            None => None,
+        };
+        let start = if request.js_render.unwrap_or(false) {
+            Start::Browser
+        } else {
+            Start::Request
+        };
+        match self
+            .ladder
+            .read_with_html(&request.url, DATA_OPTIONS, start)
+            .await
+        {
+            Ok((reading, html)) => {
+                let found = data::read(&html, &reading.page_url, fields.as_deref());
+                CallToolResult::success(vec![ContentBlock::text(render_data(&reading, found))])
             }
             Err(error) => {
                 CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
@@ -426,6 +489,39 @@ impl Deepcrawl {
             }
         }
     }
+}
+
+/// The data of a page as one JSON document that stays under what a host accepts.
+fn render_data(reading: &Reading, mut found: PageData) -> String {
+    let render = |found: &PageData| {
+        let mut document = serde_json::json!({
+            "url": reading.page_url.as_str(),
+            "engine": reading.engine.to_string(),
+        });
+        if let Some(caveat) = &reading.caveat {
+            document["warning"] =
+                format!("{caveat}. Do not take this for the content of the page.").into();
+        }
+        if let (Some(document), Ok(serde_json::Value::Object(data))) =
+            (document.as_object_mut(), serde_json::to_value(found))
+        {
+            document.extend(data);
+        }
+        document.to_string()
+    };
+    let mut rendered = render(&found);
+    // JSON-LD is the only part without a size of its own: its last blocks give way first.
+    let blocks = found.json_ld.len();
+    while rendered.chars().count() > DEFAULT_MAX_CHARS && !found.json_ld.is_empty() {
+        found.json_ld.pop();
+        let left_out = blocks - found.json_ld.len();
+        found.notes.retain(|note| !note.ends_with(JSON_LD_CUT));
+        found
+            .notes
+            .push(format!("the last {left_out} of {blocks} {JSON_LD_CUT}"));
+        rendered = render(&found);
+    }
+    rendered
 }
 
 /// The screenshot a request asks for, or why it cannot be taken.
@@ -825,6 +921,50 @@ mod tests {
     }
 
     #[test]
+    fn the_data_of_a_page_is_one_json_document_with_its_source() {
+        let mut page = reading(0);
+        let found = PageData {
+            meta: BTreeMap::from([("title".to_owned(), "Guide".to_owned())]),
+            json_ld: vec![serde_json::json!({"@type": "Article"})],
+            fields: Some(BTreeMap::from([(
+                "prices".to_owned(),
+                vec!["89,00 €".to_owned()],
+            )])),
+            notes: Vec::new(),
+        };
+        assert_eq!(
+            render_data(&page, found),
+            r#"{"url":"https://example.org/guide","engine":"moli","meta":{"title":"Guide"},"jsonLd":[{"@type":"Article"}],"fields":{"prices":["89,00 €"]}}"#
+        );
+        page.caveat = Some("only 10 characters were read".to_owned());
+        let doubtful = render_data(&page, PageData::default());
+        assert!(
+            doubtful.contains(r#""warning":"only 10 characters were read. Do not take this for the content of the page.""#),
+            "{doubtful}"
+        );
+    }
+
+    #[test]
+    fn json_ld_too_large_for_one_result_loses_its_last_blocks() {
+        let block = serde_json::json!({ "text": "x".repeat(25_000) });
+        let found = PageData {
+            json_ld: vec![block.clone(), block.clone(), block],
+            ..PageData::default()
+        };
+        let rendered = render_data(&reading(0), found);
+        assert!(rendered.chars().count() <= DEFAULT_MAX_CHARS);
+        let document: serde_json::Value =
+            serde_json::from_str(&rendered).expect("the result is still valid JSON");
+        assert_eq!(document["jsonLd"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            document["notes"],
+            serde_json::json!([
+                "the last 1 of 3 JSON-LD blocks were left out to keep the result under the size a host accepts"
+            ])
+        );
+    }
+
+    #[test]
     fn a_doubtful_reading_is_announced_before_its_text() {
         let mut doubtful = reading(0);
         doubtful.caveat = Some("only 10 characters were read".to_owned());
@@ -932,6 +1072,7 @@ mod tests {
             [
                 "deepcrawl_clone",
                 "deepcrawl_crawl",
+                "deepcrawl_extract",
                 "deepcrawl_map",
                 "deepcrawl_scrape",
                 "deepcrawl_screenshot"

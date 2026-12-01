@@ -9,7 +9,7 @@ use serde_json::json;
 use support::{Client, SERVER};
 
 #[test]
-fn the_server_introduces_itself_and_lists_its_five_tools() {
+fn the_server_introduces_itself_and_lists_its_six_tools() {
     let mut client = Client::start();
     let listed = client.request("tools/list", json!({}));
     let mut names: Vec<&str> = listed["result"]["tools"]
@@ -24,6 +24,7 @@ fn the_server_introduces_itself_and_lists_its_five_tools() {
         [
             "deepcrawl_clone",
             "deepcrawl_crawl",
+            "deepcrawl_extract",
             "deepcrawl_map",
             "deepcrawl_scrape",
             "deepcrawl_screenshot"
@@ -62,6 +63,10 @@ fn every_tool_refuses_an_address_of_this_machine() {
             json!({ "url": "http://127.0.0.1:9/" }),
         ),
         (
+            "deepcrawl_extract",
+            json!({ "url": "http://192.168.0.10/", "selectors": { "title": "h1" } }),
+        ),
+        (
             "deepcrawl_screenshot",
             json!({ "url": "file:///etc/hosts" }),
         ),
@@ -91,6 +96,20 @@ fn a_clone_needs_an_absolute_folder() {
         answer.text.contains("outputDir must be an absolute path"),
         "{}",
         answer.text
+    );
+}
+
+#[test]
+fn a_selector_that_is_not_css_is_refused_before_the_page_is_asked_for() {
+    let mut client = Client::start();
+    let answer = client.call(
+        "deepcrawl_extract",
+        json!({ "url": "https://example.org/", "selectors": { "price": "div >> span" } }),
+    );
+    assert!(answer.is_error, "{}", answer.text);
+    assert_eq!(
+        answer.text,
+        "Erreur: the selector of \"price\" is not valid CSS: div >> span"
     );
 }
 
