@@ -123,6 +123,8 @@ pub(crate) mod test_server {
     use tokio::net::TcpListener;
 
     pub const PAGE: &str = "<html><head><title>Local page</title></head><body><p>Hello from the test server.</p></body></html>";
+    /// Not valid text: a file must come out of a clone byte for byte.
+    pub const LOGO_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd\x00";
 
     fn response(status: &str, extra_header: &str, body: &str) -> Vec<u8> {
         typed_response(
@@ -228,6 +230,21 @@ pub(crate) mod test_server {
                 "",
             ),
             "/site/private/secret" => site_page("Secret", &[]),
+            // A page with a stylesheet that needs two more files, an image, and a missing image.
+            "/clone/" => response(
+                "200 OK",
+                "",
+                "<html><head><title>Clone me</title><link rel=\"stylesheet\" href=\"site.css\"></head><body><h1>Clone me</h1><p>A page with its own files.</p><img src=\"logo.png\" alt=\"Logo\"><img src=\"missing.png\" alt=\"Gone\"></body></html>",
+            ),
+            "/clone/site.css" => typed_response(
+                "200 OK",
+                "text/css",
+                "",
+                b"@import \"more.css\";\n@font-face { font-family: A; src: url(fonts/a.woff2) }\nh1 { font-family: A }\n",
+            ),
+            "/clone/more.css" => typed_response("200 OK", "text/css", "", b"p { color: #333 }\n"),
+            "/clone/fonts/a.woff2" => typed_response("200 OK", "font/woff2", "", b"wOF2\x00\x01\xff\xfe"),
+            "/clone/logo.png" => typed_response("200 OK", "image/png", "", LOGO_BYTES),
             _ => return None,
         })
     }

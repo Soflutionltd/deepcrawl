@@ -1450,6 +1450,7 @@ dependencies = [
  "html-to-markdown-rs",
  "moli",
  "quick-xml",
+ "regex",
  "rmcp",
  "serde",
  "serde_json",

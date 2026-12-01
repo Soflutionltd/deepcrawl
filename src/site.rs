@@ -119,6 +119,10 @@ impl Site {
         Self { ladder, cache }
     }
 
+    pub fn ladder(&self) -> &Ladder {
+        &self.ladder
+    }
+
     pub async fn map(&self, raw_url: &str, max_urls: usize) -> Result<SiteMap, ReadError> {
         let policy = self.ladder.policy();
         let start = parse_url(raw_url, policy)?;

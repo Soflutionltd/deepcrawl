@@ -8,9 +8,11 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cache::{Cache, RETENTION};
+use crate::clone::{CLONE_BUDGET, CloneReport, CloneRequest, clone_site};
 use crate::extract::ExtractOptions;
 use crate::fetch::http::ClientError;
 use crate::fetch::ladder::{Ladder, Reading, Start};
@@ -27,6 +29,7 @@ const MAX_CRAWL_PAGES: usize = 100;
 const DEFAULT_PAGE_EXCERPT: usize = 2_000;
 const DEFAULT_CACHE_MINUTES: u64 = 60;
 const LISTED_PAGE_IMAGES: usize = 10;
+const MAX_CLONE_DEPTH: usize = 3;
 
 const INSTRUCTIONS: &str = "deepcrawl reads public web pages without an API key and returns them as markdown. \
 It sends no cookies and fills no forms, so it cannot read pages behind a login; use a browser tool for those.\n\
@@ -36,6 +39,9 @@ deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from i
 deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
 It leaves alone the pages robots.txt disallows, and stops starting new pages after 90 seconds: the result then says how many are left, \
 and the same call again goes on from there, because pages read in the last hour come from a cache on disk (cacheMinutes: 0 reads everything again).\n\
+deepcrawl_clone is the only tool that writes: it copies a page, and with depth the pages it links to on the same site, into a folder with their CSS, scripts, images and fonts, \
+addresses rewritten to the local files. Before calling it, ask the user where to write (default ~/deepcrawl-clones/<domain>; files of the same name there are replaced) \
+and whether they may copy that site. It stops after 150 seconds; the same call again downloads only what is missing.\n\
 Engines, tried in this order, each only when the one before failed or returned an empty, very short or anti-bot page: \
 http (one request, no JavaScript), moli (headless engine that runs JavaScript), chrome (the Chrome installed on this machine, headless, one page at a time). \
 jsRender: true skips http; use it when a page came back without the part you need, not by default.\n\
@@ -103,6 +109,27 @@ pub struct CrawlToolRequest {
         description = "Âge maximal, en minutes, d'une page reprise du cache disque au lieu d'être relue (défaut: 60, max: 1440, 0: tout relire)"
     )]
     pub cache_minutes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CloneToolRequest {
+    #[schemars(description = "URL de la page à copier (http ou https, internet public)")]
+    pub url: String,
+    #[schemars(
+        description = "Dossier de sortie, chemin absolu ou commençant par ~/ (défaut: ~/deepcrawl-clones/<domaine>)"
+    )]
+    pub output_dir: Option<String>,
+    #[schemars(
+        description = "Profondeur de suivi des liens internes: 0 = la page seule, 1 = la page et celles qu'elle lie (défaut: 0, max: 3)"
+    )]
+    pub depth: Option<usize>,
+    #[schemars(description = "Nombre maximal de pages copiées (défaut: 20, max: 100)")]
+    pub max_pages: Option<usize>,
+    #[schemars(
+        description = "Lire chaque page directement avec un moteur qui exécute le JavaScript: bien plus lent (défaut: false)"
+    )]
+    pub js_render: Option<bool>,
 }
 
 /// How much of each crawled page is shown.
@@ -267,6 +294,94 @@ impl Deepcrawl {
             }
         }
     }
+
+    #[tool(
+        name = "deepcrawl_clone",
+        description = "Copie une page web sur le disque avec ce qu'il lui faut pour s'afficher hors ligne: HTML, CSS, JavaScript, images, polices. Les adresses sont réécrites vers les fichiers locaux. Peut suivre les liens internes pour copier plusieurs pages. Écrit dans un dossier: les fichiers de même nom y sont remplacés. Sans clé d'API.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn clone_pages(
+        &self,
+        Parameters(request): Parameters<CloneToolRequest>,
+    ) -> CallToolResult {
+        let depth = request.depth.unwrap_or(0);
+        let max_pages = request.max_pages.unwrap_or(DEFAULT_CRAWL_PAGES);
+        let refusal = if depth > MAX_CLONE_DEPTH {
+            Some(format!("depth must be at most {MAX_CLONE_DEPTH}"))
+        } else if !(1..=MAX_CRAWL_PAGES).contains(&max_pages) {
+            Some(format!("maxPages must be between 1 and {MAX_CRAWL_PAGES}"))
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {refusal}"))]);
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let output =
+            match clone_folder(request.output_dir.as_deref(), &request.url, home.as_deref()) {
+                Ok(output) => output,
+                Err(refusal) => {
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Erreur: {refusal}"
+                    ))]);
+                }
+            };
+        let cloned = clone_site(
+            &self.site,
+            CloneRequest {
+                url: &request.url,
+                output: &output,
+                depth,
+                max_pages,
+                start: if request.js_render.unwrap_or(false) {
+                    Start::Browser
+                } else {
+                    Start::Request
+                },
+            },
+        )
+        .await;
+        match cloned {
+            Ok(report) => CallToolResult::success(vec![ContentBlock::text(render_clone(&report))]),
+            Err(error) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
+            }
+        }
+    }
+}
+
+/// The folder a clone is written to: the one asked for, which must be absolute once `~`
+/// is replaced by the home folder, or `deepcrawl-clones/<host>` in the home folder.
+fn clone_folder(asked: Option<&str>, url: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    let no_home = "the home folder of this user is unknown: give outputDir as an absolute path";
+    match asked.map(str::trim).filter(|asked| !asked.is_empty()) {
+        Some(asked) => {
+            let folder = match asked.strip_prefix("~/") {
+                Some(rest) => home.ok_or(no_home)?.join(rest),
+                None => PathBuf::from(asked),
+            };
+            if folder.is_absolute() {
+                Ok(folder)
+            } else {
+                Err(format!(
+                    "outputDir must be an absolute path, got \"{asked}\""
+                ))
+            }
+        }
+        None => {
+            let host = url::Url::parse(url.trim())
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(|host| host.replace(['.', ':'], "_")))
+                .ok_or_else(|| format!("invalid URL \"{url}\""))?;
+            Ok(home.ok_or(no_home)?.join("deepcrawl-clones").join(host))
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -314,6 +429,63 @@ fn render_scrape(reading: &Reading, window: Window) -> String {
             ));
         }
         sections.push(links);
+    }
+    sections.join("\n\n")
+}
+
+fn render_clone(report: &CloneReport) -> String {
+    let megabytes = report.bytes as f64 / 1024.0 / 1024.0;
+    let mut summary = vec![
+        format!("**Folder:** {}", report.output.display()),
+        format!("**Open:** {}", report.entry.display()),
+        format!("**Pages copied:** {}", report.pages),
+        format!(
+            "**Files downloaded:** {} ({} more were already in the folder)",
+            report.assets_downloaded, report.assets_reused
+        ),
+        format!("**Written:** {megabytes:.2} MB"),
+    ];
+    if report.assets_left > 0 {
+        let reason = if report.out_of_time {
+            format!("the clone stopped after {} s", CLONE_BUDGET.as_secs())
+        } else {
+            "the file limit was reached".to_owned()
+        };
+        summary.push(format!(
+            "{} files were not downloaded: {reason}. Call again with the same arguments: files already in the folder are not downloaded twice.",
+            report.assets_left
+        ));
+    }
+    if report.left_by_robots > 0 {
+        summary.push(format!(
+            "{} pages left alone: robots.txt asks crawlers not to read them.",
+            report.left_by_robots
+        ));
+    }
+    let mut sections = vec!["# Clone finished".to_owned(), summary.join("\n")];
+    let listed = &report.files[..report.files.len().min(LISTED_LINKS)];
+    let mut files = format!("## Files ({})\n{}", report.files.len(), bullet_list(listed));
+    if report.files.len() > LISTED_LINKS {
+        files.push_str(&format!(
+            "\n... and {} more",
+            report.files.len() - LISTED_LINKS
+        ));
+    }
+    sections.push(files);
+    if !report.failures.is_empty() {
+        let listed = &report.failures[..report.failures.len().min(LISTED_LINKS)];
+        let mut failures = format!(
+            "## Not copied ({}): these still point at the site\n{}",
+            report.failures.len(),
+            bullet_list(listed)
+        );
+        if report.failures.len() > LISTED_LINKS {
+            failures.push_str(&format!(
+                "\n... and {} more",
+                report.failures.len() - LISTED_LINKS
+            ));
+        }
+        sections.push(failures);
     }
     sections.join("\n\n")
 }
@@ -584,7 +756,62 @@ mod tests {
         tools.sort_unstable();
         assert_eq!(
             tools,
-            ["deepcrawl_crawl", "deepcrawl_map", "deepcrawl_scrape"]
+            [
+                "deepcrawl_clone",
+                "deepcrawl_crawl",
+                "deepcrawl_map",
+                "deepcrawl_scrape"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_clone_goes_to_the_folder_asked_for_or_to_one_named_after_the_site() {
+        let home = Path::new("/home/tester");
+        let folder = |asked, url| clone_folder(asked, url, Some(home));
+        assert_eq!(
+            folder(None, "https://www.example.org/pricing"),
+            Ok(PathBuf::from(
+                "/home/tester/deepcrawl-clones/www_example_org"
+            ))
+        );
+        assert_eq!(
+            folder(Some("~/Sites/copy"), "https://example.org/"),
+            Ok(PathBuf::from("/home/tester/Sites/copy"))
+        );
+        assert_eq!(
+            folder(Some("/srv/copy"), "https://example.org/"),
+            Ok(PathBuf::from("/srv/copy"))
+        );
+        assert!(folder(Some("copies/site"), "https://example.org/").is_err());
+        assert!(folder(None, "not an address").is_err());
+        assert!(clone_folder(None, "https://example.org/", None).is_err());
+        assert!(clone_folder(Some("~/copy"), "https://example.org/", None).is_err());
+    }
+
+    #[test]
+    fn a_clone_reports_where_it_went_and_what_it_could_not_copy() {
+        let report = CloneReport {
+            output: PathBuf::from("/home/tester/deepcrawl-clones/example_org"),
+            entry: PathBuf::from(
+                "/home/tester/deepcrawl-clones/example_org/example.org/index.html",
+            ),
+            pages: 1,
+            assets_downloaded: 2,
+            assets_reused: 1,
+            bytes: 1_572_864,
+            files: vec![
+                "example.org/app.css".to_owned(),
+                "example.org/index.html".to_owned(),
+            ],
+            failures: vec!["https://example.org/gone.png: HTTP 404".to_owned()],
+            left_by_robots: 0,
+            assets_left: 3,
+            out_of_time: true,
+        };
+        assert_eq!(
+            render_clone(&report),
+            "# Clone finished\n\n**Folder:** /home/tester/deepcrawl-clones/example_org\n**Open:** /home/tester/deepcrawl-clones/example_org/example.org/index.html\n**Pages copied:** 1\n**Files downloaded:** 2 (1 more were already in the folder)\n**Written:** 1.50 MB\n3 files were not downloaded: the clone stopped after 150 s. Call again with the same arguments: files already in the folder are not downloaded twice.\n\n## Files (2)\n- example.org/app.css\n- example.org/index.html\n\n## Not copied (1): these still point at the site\n- https://example.org/gone.png: HTTP 404"
         );
     }
 

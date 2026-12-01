@@ -23,6 +23,7 @@ html-to-markdown-rs = "3.24.0"
 # The Moli browser engine, compiled in. It is not published on crates.io: pinned to the commit of its v1.1.28 release.
 moli = { git = "https://github.com/lexmount/moli", rev = "95948200df1bfa269c2f60a7c570bef1b8b247ab" }
 quick-xml = "0.41.0"
+regex = "1"
 rmcp = { version = "3.12.0", features = ["transport-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -34,6 +35,11 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "process", "sync", "fs"] }
 # Not above the version of the copy Moli patches in, below.
 url = "2.5.8"
+
+# As in Moli's own workspace. Without unwinding code the debug executable also stays under
+# the size at which the macOS linker warns that it can no longer index the unwind tables.
+[profile.dev]
+panic = "abort"
 
 # Moli builds against modified copies of these crates. Cargo only applies patches declared by
 # the package being built, so its table is repeated here, at the revisions of Moli v1.1.28.

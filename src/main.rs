@@ -5,6 +5,7 @@
 //! one page.
 
 mod cache;
+mod clone;
 mod extract;
 mod fetch;
 mod guard;
