@@ -252,36 +252,35 @@ function requestOnce(url: URL, headers: Record<string, string>, policy: NetworkP
 }
 
 function readBody(response: http.IncomingMessage, maxBytes: number, budget: ByteBudget | undefined): Promise<Buffer> {
-  const limit = budget ? Math.min(maxBytes, budget.remaining) : maxBytes;
-  const overLimit = (): Error =>
-    budget && budget.remaining < maxBytes
-      ? budget.exhausted()
-      : new ResponseTooLargeError(`Response larger than ${maxBytes} bytes (DEEPCRAWL_MAX_RESPONSE_BYTES): reading stopped, nothing kept.`);
+  const tooLarge = () =>
+    new ResponseTooLargeError(`Response larger than ${maxBytes} bytes (DEEPCRAWL_MAX_RESPONSE_BYTES): reading stopped, nothing kept.`);
 
   return new Promise((resolve, reject) => {
     const fail = (error: Error) => {
       response.destroy();
       reject(error);
     };
-    if (Number(response.headers["content-length"]) > limit && !response.headers["content-encoding"]) return fail(overLimit());
-
     const encoding = (response.headers["content-encoding"] ?? "").toLowerCase();
+    const declared = Number(response.headers["content-length"]);
+    if (!encoding && declared > maxBytes) return fail(tooLarge());
+    if (!encoding && budget && declared > budget.remaining) return fail(budget.exhausted());
+
     let stream: Readable = response;
     if (encoding === "gzip" || encoding === "x-gzip") stream = response.pipe(zlib.createGunzip());
     else if (encoding === "deflate") stream = response.pipe(zlib.createInflate());
     else if (encoding === "br") stream = response.pipe(zlib.createBrotliDecompress());
 
+    // Counted after decompression, chunk by chunk: a small compressed body cannot expand past the limits.
     const chunks: Buffer[] = [];
     let size = 0;
     stream.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      if (size > limit) return fail(overLimit());
+      if (budget) budget.used += chunk.length;
+      if (size > maxBytes) return fail(tooLarge());
+      if (budget && budget.remaining < 0) return fail(budget.exhausted());
       chunks.push(chunk);
     });
-    stream.on("end", () => {
-      if (budget) budget.used += size;
-      resolve(Buffer.concat(chunks));
-    });
+    stream.on("end", () => resolve(Buffer.concat(chunks)));
     stream.on("error", fail);
     if (stream !== response) response.on("error", fail);
   });

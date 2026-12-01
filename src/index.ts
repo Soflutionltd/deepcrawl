@@ -12,7 +12,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { attachUpdateNotice, startUpdateCheck } from "./update-notice.js";
-import { ByteBudget, RefusedError, assertUrlAllowed, assertUrlResolvesAllowed, currentPolicy, fetchGuarded, startGuardProxy } from "./net.js";
+import {
+  BudgetExhaustedError, ByteBudget, RefusedError, ResponseTooLargeError,
+  assertUrlAllowed, assertUrlResolvesAllowed, currentPolicy, fetchGuarded, readSizeLimits, startGuardProxy,
+} from "./net.js";
 import { localPathForUrl, prepareOutputDir, writeInside } from "./files.js";
 import { z } from "zod";
 import * as cheerio from "cheerio";
@@ -84,14 +87,33 @@ function getHeaders(): Record<string, string> {
   };
 }
 
+// ─── Operation: one tool call and its download limits ────────────────
+
+interface Operation {
+  /** Bytes this tool call may still download, all responses together. */
+  budget: ByteBudget;
+  /** Limit for one response, in bytes. */
+  maxResponseBytes: number;
+}
+
+function startOperation(): Operation {
+  const limits = readSizeLimits();
+  return { budget: new ByteBudget(limits.maxTotalBytes), maxResponseBytes: limits.maxResponseBytes };
+}
+
+function isSizeLimit(error: unknown): error is ResponseTooLargeError | BudgetExhaustedError {
+  return error instanceof ResponseTooLargeError || error instanceof BudgetExhaustedError;
+}
+
 // ─── Playwright Fetch (JS rendering) ─────────────────────────────────
 
-async function fetchWithPlaywright(url: string, timeoutMs = DEFAULT_TIMEOUT): Promise<{ html: string; finalUrl: string; status: number } | null> {
+async function fetchWithPlaywright(url: string, op: Operation, timeoutMs = DEFAULT_TIMEOUT): Promise<{ html: string; finalUrl: string; status: number } | null> {
   if (!playwright) return null;
   const policy = currentPolicy();
   await assertUrlResolvesAllowed(url, policy);
   // The browser resolves names and follows redirects on its own: all its traffic goes through the guard proxy.
-  const proxy = await startGuardProxy(policy, new ByteBudget(Infinity));
+  // The proxy also counts what the browser downloads against the operation's budget.
+  const proxy = await startGuardProxy(policy, op.budget);
   let browser;
   try {
     browser = await playwright.chromium.launch({ headless: true, proxy: { server: proxy.url, bypass: "<-loopback>" } });
@@ -113,11 +135,15 @@ async function fetchWithPlaywright(url: string, timeoutMs = DEFAULT_TIMEOUT): Pr
     // Wait for dynamic content
     await page.waitForTimeout(1500);
     const html = await page.content();
+    if (Buffer.byteLength(html) > op.maxResponseBytes) {
+      throw new ResponseTooLargeError(`Rendered page larger than ${op.maxResponseBytes} bytes (DEEPCRAWL_MAX_RESPONSE_BYTES): nothing kept.`);
+    }
     const finalUrl = page.url();
     const status = response.status();
     return { html, finalUrl, status };
   } catch (error) {
-    if (error instanceof RefusedError) throw error;
+    if (proxy.budgetExhausted()) throw op.budget.exhausted();
+    if (error instanceof RefusedError || isSizeLimit(error)) throw error;
     return null;
   } finally {
     if (browser) await browser.close().catch(() => {});
@@ -127,25 +153,26 @@ async function fetchWithPlaywright(url: string, timeoutMs = DEFAULT_TIMEOUT): Pr
 
 // ─── Standard Fetch ──────────────────────────────────────────────────
 
-async function fetchPage(url: string, timeoutMs = DEFAULT_TIMEOUT, jsRender = false): Promise<{ html: string; finalUrl: string; status: number }> {
+async function fetchPage(url: string, op: Operation, options: { timeoutMs?: number; jsRender?: boolean } = {}): Promise<{ html: string; finalUrl: string; status: number }> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT;
   assertUrlAllowed(url);
   // Try Playwright first if JS rendering requested and available
-  if (jsRender && playwrightAvailable) {
-    const result = await fetchWithPlaywright(url, timeoutMs);
+  if (options.jsRender && playwrightAvailable) {
+    const result = await fetchWithPlaywright(url, op, timeoutMs);
     if (result) return result;
     // Fallback to standard fetch
   }
   
   await randomDelay();
-  const res = await fetchGuarded(url, { timeoutMs, headers: getHeaders(), maxBytes: Infinity });
+  const res = await fetchGuarded(url, { timeoutMs, headers: getHeaders(), maxBytes: op.maxResponseBytes, budget: op.budget });
   if (res.status < 200 || res.status > 299) throw new Error(`HTTP ${res.status} from ${res.finalUrl}`);
   return { html: res.body.toString("utf8"), finalUrl: res.finalUrl, status: res.status };
 }
 
-async function fetchBinary(url: string, timeoutMs = DEFAULT_TIMEOUT): Promise<Buffer> {
+async function fetchBinary(url: string, op: Operation, timeoutMs = DEFAULT_TIMEOUT): Promise<Buffer> {
   assertUrlAllowed(url);
   await randomDelay(100, 600);
-  const res = await fetchGuarded(url, { timeoutMs, headers: { "User-Agent": randomUA() }, maxBytes: Infinity });
+  const res = await fetchGuarded(url, { timeoutMs, headers: { "User-Agent": randomUA() }, maxBytes: op.maxResponseBytes, budget: op.budget });
   if (res.status < 200 || res.status > 299) throw new Error(`HTTP ${res.status} from ${res.finalUrl}`);
   return res.body;
 }
@@ -203,8 +230,8 @@ interface ScrapeResult {
   metadata: Record<string, string>;
 }
 
-async function scrapePage(url: string, options: { includeLinks?: boolean; includeImages?: boolean; mainContentOnly?: boolean; jsRender?: boolean } = {}): Promise<ScrapeResult> {
-  const page = await fetchPage(url, DEFAULT_TIMEOUT, options.jsRender ?? false);
+async function scrapePage(url: string, op: Operation, options: { includeLinks?: boolean; includeImages?: boolean; mainContentOnly?: boolean; jsRender?: boolean } = {}): Promise<ScrapeResult> {
+  const page = await fetchPage(url, op, { jsRender: options.jsRender });
   
   const $ = cheerio.load(page.html);
   cleanHtml($);
@@ -285,7 +312,7 @@ interface CloneResult {
   stopped?: string;
 }
 
-async function clonePage(url: string, outputDir: string, options: { depth?: number; sameOriginOnly?: boolean; jsRender?: boolean } = {}): Promise<CloneResult> {
+async function clonePage(url: string, outputDir: string, op: Operation, options: { depth?: number; sameOriginOnly?: boolean; jsRender?: boolean } = {}): Promise<CloneResult> {
   const depth = options.depth ?? 0;
   const sameOriginOnly = options.sameOriginOnly ?? true;
   const jsRender = options.jsRender ?? false;
@@ -303,7 +330,7 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
     if (!assetPaths.has(assetUrl)) {
       assetPaths.set(assetUrl, null);
       try {
-        const data = await fetchBinary(assetUrl);
+        const data = await fetchBinary(assetUrl, op);
         const localPath = localPathForUrl(assetUrl);
         writeInside(dir, localPath, data);
         totalBytes += data.length;
@@ -311,6 +338,7 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
         assetPaths.set(assetUrl, localPath);
         if (isStylesheet) await downloadCssAssets(assetUrl, data.toString("utf8"), (referenced) => saveAsset(dir, referenced));
       } catch (error) {
+        if (error instanceof BudgetExhaustedError) throw error;
         failedAssets.push(`${assetUrl}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
@@ -339,9 +367,13 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
     
     let page;
     try {
-      page = await fetchPage(pageUrl, DEFAULT_TIMEOUT, jsRender);
+      page = await fetchPage(pageUrl, op, { jsRender });
     } catch (error) {
       if (pageUrl === url) throw error;
+      if (error instanceof BudgetExhaustedError) {
+        stopped = error.message;
+        break;
+      }
       failedPages.push(`${pageUrl}: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }
@@ -393,24 +425,30 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
     });
     
     // Download assets and rewrite URLs
-    for (const asset of assets) {
-      if (!/^https?:/i.test(asset.url)) continue; // data: and other inline sources are not files to fetch
-      // Rewrite URL in HTML
-      const localPath = await saveAsset(root, asset.url, asset.stylesheet);
-      if (localPath) asset.el.attr(asset.attr, localPath);
-    }
-
-    // Background images in inline styles
-    for (const el of $("[style*='url(']").toArray()) {
-      let style = $(el).attr("style") || "";
-      for (const [, reference] of [...style.matchAll(/url\(['"]?(.*?)['"]?\)/g)]) {
-        let assetUrl: string;
-        try { assetUrl = new URL(reference!, page.finalUrl).href; } catch { continue; }
-        if (!/^https?:/i.test(assetUrl)) continue;
-        const localPath = await saveAsset(root, assetUrl);
-        if (localPath) style = style.replace(reference!, localPath);
+    try {
+      for (const asset of assets) {
+        if (!/^https?:/i.test(asset.url)) continue; // data: and other inline sources are not files to fetch
+        // Rewrite URL in HTML
+        const localPath = await saveAsset(root, asset.url, asset.stylesheet);
+        if (localPath) asset.el.attr(asset.attr, localPath);
       }
-      $(el).attr("style", style);
+
+      // Background images in inline styles
+      for (const el of $("[style*='url(']").toArray()) {
+        let style = $(el).attr("style") || "";
+        for (const [, reference] of [...style.matchAll(/url\(['"]?(.*?)['"]?\)/g)]) {
+          let assetUrl: string;
+          try { assetUrl = new URL(reference!, page.finalUrl).href; } catch { continue; }
+          if (!/^https?:/i.test(assetUrl)) continue;
+          const localPath = await saveAsset(root, assetUrl);
+          if (localPath) style = style.replace(reference!, localPath);
+        }
+        $(el).attr("style", style);
+      }
+    } catch (error) {
+      // Out of budget: the page is saved with the assets it already has, then the clone stops.
+      if (!(error instanceof BudgetExhaustedError)) throw error;
+      stopped = error.message;
     }
 
     // Save HTML
@@ -424,6 +462,7 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
     } catch (error) {
       failedPages.push(`${pageUrl}: ${error instanceof Error ? error.message : String(error)}`);
     }
+    if (stopped) break;
     
     // Follow links if depth > 0
     if (currentDepth < depth) {
@@ -449,9 +488,11 @@ interface CrawlResult {
   pages: Array<{ url: string; title: string; markdown: string }>;
   totalPages: number;
   errors: string[];
+  /** Why the crawl ended before its queue was empty, when it did. */
+  stopped?: string;
 }
 
-async function crawlSite(url: string, options: { maxPages?: number; sameOriginOnly?: boolean; includeImages?: boolean; jsRender?: boolean } = {}): Promise<CrawlResult> {
+async function crawlSite(url: string, op: Operation, options: { maxPages?: number; sameOriginOnly?: boolean; includeImages?: boolean; jsRender?: boolean } = {}): Promise<CrawlResult> {
   const maxPages = Math.min(options.maxPages ?? 20, MAX_PAGES);
   const sameOriginOnly = options.sameOriginOnly ?? true;
   const baseUrl = new URL(url);
@@ -459,15 +500,16 @@ async function crawlSite(url: string, options: { maxPages?: number; sameOriginOn
   const queue: string[] = [url];
   const pages: CrawlResult["pages"] = [];
   const errors: string[] = [];
-  
-  while (queue.length > 0 && visited.size < maxPages) {
+  let stopped: string | undefined;
+
+  while (queue.length > 0 && visited.size < maxPages && !stopped) {
     // Process batch
     const batch = queue.splice(0, MAX_CONCURRENT);
     const results = await Promise.allSettled(
       batch.filter(u => !visited.has(u)).map(async (pageUrl) => {
         visited.add(pageUrl);
         try {
-          const result = await scrapePage(pageUrl, { includeLinks: true, includeImages: options.includeImages ?? false, mainContentOnly: true, jsRender: options.jsRender ?? false });
+          const result = await scrapePage(pageUrl, op, { includeLinks: true, includeImages: options.includeImages ?? false, mainContentOnly: true, jsRender: options.jsRender ?? false });
           pages.push({ url: result.url, title: result.title, markdown: result.markdown });
           
           // Add discovered links to queue
@@ -484,13 +526,14 @@ async function crawlSite(url: string, options: { maxPages?: number; sameOriginOn
             } catch {}
           }
         } catch (err: any) {
-          errors.push(`${pageUrl}: ${err.message}`);
+          if (err instanceof BudgetExhaustedError) stopped = err.message;
+          else errors.push(`${pageUrl}: ${err.message}`);
         }
       })
     );
   }
   
-  return { pages, totalPages: pages.length, errors };
+  return { pages, totalPages: pages.length, errors, stopped };
 }
 
 // ─── MAP: Discover all URLs ──────────────────────────────────────────
@@ -500,15 +543,22 @@ interface MapResult {
   fromSitemap: number;
   fromCrawl: number;
   total: number;
+  /** "<url>: <reason>" for each file left out because of a size limit. */
+  skipped: string[];
 }
 
-async function mapSite(url: string, options: { maxUrls?: number } = {}): Promise<MapResult> {
+async function mapSite(url: string, op: Operation, options: { maxUrls?: number } = {}): Promise<MapResult> {
   const maxUrls = options.maxUrls ?? 200;
   const baseUrl = new URL(url);
   const urls = new Set<string>();
   let fromSitemap = 0;
   let fromCrawl = 0;
-  
+  const skipped: string[] = [];
+  // A missing sitemap is expected and stays silent; a file cut by a size limit is reported.
+  const noteSizeLimit = (fileUrl: string, error: unknown) => {
+    if (isSizeLimit(error)) skipped.push(`${fileUrl}: ${error.message}`);
+  };
+
   // Try sitemap.xml
   const sitemapUrls = [
     `${baseUrl.origin}/sitemap.xml`,
@@ -518,7 +568,7 @@ async function mapSite(url: string, options: { maxUrls?: number } = {}): Promise
   
   for (const sitemapUrl of sitemapUrls) {
     try {
-      const page = await fetchPage(sitemapUrl, 10000);
+      const page = await fetchPage(sitemapUrl, op, { timeoutMs: 10000 });
       // Parse sitemap XML
       const $ = cheerio.load(page.html, { xmlMode: true });
       // Standard sitemap
@@ -535,33 +585,33 @@ async function mapSite(url: string, options: { maxUrls?: number } = {}): Promise
         }
       });
       if (urls.size > 0) break; // Found sitemap, stop trying
-    } catch {}
+    } catch (error) { noteSizeLimit(sitemapUrl, error); }
   }
   
   // Also try robots.txt for sitemap references
   try {
-    const robotsPage = await fetchPage(`${baseUrl.origin}/robots.txt`, 5000);
+    const robotsPage = await fetchPage(`${baseUrl.origin}/robots.txt`, op, { timeoutMs: 5000 });
     const sitemapMatches = robotsPage.html.match(/Sitemap:\s*(.+)/gi);
     if (sitemapMatches) {
       for (const match of sitemapMatches) {
         const smUrl = match.replace(/Sitemap:\s*/i, "").trim();
         if (!sitemapUrls.includes(smUrl)) {
           try {
-            const page = await fetchPage(smUrl, 10000);
+            const page = await fetchPage(smUrl, op, { timeoutMs: 10000 });
             const $ = cheerio.load(page.html, { xmlMode: true });
             $("url > loc").each(function() {
               const loc = $(this).text().trim();
               if (loc && urls.size < maxUrls) { urls.add(loc); fromSitemap++; }
             });
-          } catch {}
+          } catch (error) { noteSizeLimit(smUrl, error); }
         }
       }
     }
-  } catch {}
+  } catch (error) { noteSizeLimit(`${baseUrl.origin}/robots.txt`, error); }
   
   // Crawl homepage for additional links
   try {
-    const result = await scrapePage(url, { includeLinks: true, includeImages: false });
+    const result = await scrapePage(url, op, { includeLinks: true, includeImages: false });
     for (const link of result.links) {
       try {
         const linkUrl = new URL(link);
@@ -570,9 +620,9 @@ async function mapSite(url: string, options: { maxUrls?: number } = {}): Promise
         }
       } catch {}
     }
-  } catch {}
-  
-  return { urls: [...urls], fromSitemap, fromCrawl, total: urls.size };
+  } catch (error) { noteSizeLimit(url, error); }
+
+  return { urls: [...urls], fromSitemap, fromCrawl, total: urls.size, skipped };
 }
 
 
@@ -616,7 +666,7 @@ server.tool(
   },
   async ({ url, mainContentOnly, includeLinks, includeImages, jsRender }) => {
     try {
-      const result = await scrapePage(url, { mainContentOnly, includeLinks, includeImages, jsRender });
+      const result = await scrapePage(url, startOperation(), { mainContentOnly, includeLinks, includeImages, jsRender });
       const lines = [
         `# ${result.title}`,
         result.description ? `> ${result.description}` : "",
@@ -652,7 +702,7 @@ server.tool(
     try {
       const baseUrl = new URL(url);
       const dir = outputDir || join(homedir(), "deepcrawl-clones", baseUrl.hostname.replace(/[^a-zA-Z0-9-]/g, "_"));
-      const result = await clonePage(url, dir, { depth: depth ?? 0, sameOriginOnly: true, jsRender: jsRender ?? false });
+      const result = await clonePage(url, dir, startOperation(), { depth: depth ?? 0, sameOriginOnly: true, jsRender: jsRender ?? false });
       
       const lines = [
         `# Clone finished`,
@@ -693,7 +743,7 @@ server.tool(
   },
   async ({ url, maxPages, includeImages, jsRender }) => {
     try {
-      const result = await crawlSite(url, { maxPages, includeImages, jsRender });
+      const result = await crawlSite(url, startOperation(), { maxPages, includeImages, jsRender });
       const lines = [
         `# Crawl finished: ${result.totalPages} ${result.totalPages === 1 ? "page" : "pages"}`,
         "",
@@ -705,6 +755,7 @@ server.tool(
       if (result.errors.length > 0) {
         lines.push("", "## Errors", ...result.errors.map(e => `- ${e}`));
       }
+      if (result.stopped) lines.push("", result.stopped);
       return { content: [{ type: "text" as const, text: lines.join("\n") }] };
     } catch (err: any) {
       return { content: [{ type: "text" as const, text: `Error: ${err.message}` }], isError: true };
@@ -722,7 +773,7 @@ server.tool(
   },
   async ({ url, maxUrls }) => {
     try {
-      const result = await mapSite(url, { maxUrls });
+      const result = await mapSite(url, startOperation(), { maxUrls });
       const lines = [
         `# Site Map: ${new URL(url).hostname}`,
         "",
@@ -733,6 +784,7 @@ server.tool(
         "## URLs",
         ...result.urls.map(u => `- ${u}`),
       ];
+      if (result.skipped.length > 0) lines.push("", "## Skipped", ...result.skipped.map(e => `- ${e}`));
       return { content: [{ type: "text" as const, text: lines.join("\n") }] };
     } catch (err: any) {
       return { content: [{ type: "text" as const, text: `Error: ${err.message}` }], isError: true };
