@@ -2,7 +2,7 @@
 'use strict';
 // Soflution MCP supervisor: keeps the server up to date without restarting Claude or Cursor.
 //
-// Same model as McpHub. The MCP client (Claude, Cursor...) talks to this small process, which
+// The MCP client (Claude, Cursor...) talks to this small process, which
 // stays connected; the real server runs behind it as a child process. In the background the
 // supervisor asks npm for the latest version and installs it next to the current one, in
 // ~/.soflution/mcp/<package>/<version> (npm checks the package integrity). As soon as no request
