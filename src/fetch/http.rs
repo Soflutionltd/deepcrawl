@@ -9,8 +9,8 @@ use spider::reqwest::redirect::Policy;
 use spider::{Client, ClientBuilder};
 use url::Url;
 
-use super::FetchedPage;
-use crate::guard::{AddressPolicy, GuardError, GuardedResolver, check_host, check_url, parse_url};
+use super::{Engine, EngineError, FetchedPage};
+use crate::guard::{AddressPolicy, GuardError, GuardedResolver, check_url};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -18,18 +18,8 @@ const MAX_REDIRECTS: usize = 10;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
 #[derive(Debug, thiserror::Error)]
-pub enum FetchError {
-    #[error(transparent)]
-    Guard(#[from] GuardError),
-    #[error("the HTTP client could not be built: {0}")]
-    Client(String),
-    #[error("{url} could not be fetched: {reason}")]
-    Request { url: String, reason: String },
-    #[error("{url} answered HTTP {status}")]
-    Status { url: String, status: u16 },
-    #[error("{url} returned an empty page")]
-    Empty { url: String },
-}
+#[error("the HTTP client could not be built: {0}")]
+pub struct ClientError(String);
 
 #[derive(Debug, Clone)]
 pub struct HttpFetcher {
@@ -38,11 +28,7 @@ pub struct HttpFetcher {
 }
 
 impl HttpFetcher {
-    pub fn new() -> Result<Self, FetchError> {
-        Self::with_policy(AddressPolicy::PublicOnly)
-    }
-
-    fn with_policy(policy: AddressPolicy) -> Result<Self, FetchError> {
+    pub fn new(policy: AddressPolicy) -> Result<Self, ClientError> {
         let mut headers = HeaderMap::new();
         headers.insert(
             ACCEPT,
@@ -75,37 +61,35 @@ impl HttpFetcher {
             // A proxy would resolve host names itself and bypass the resolver above.
             .no_proxy()
             .build()
-            .map_err(|error| FetchError::Client(error.to_string()))?;
+            .map_err(|error| ClientError(error.to_string()))?;
 
         Ok(Self { client, policy })
     }
 
-    pub async fn fetch(&self, raw_url: &str) -> Result<FetchedPage, FetchError> {
-        let url = parse_url(raw_url, self.policy)?;
-        check_host(&url, self.policy).await?;
+    pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, EngineError> {
+        // A literal address never goes through the resolver, so it is checked here.
+        check_url(url, self.policy)?;
         let page = Page::new_page(url.as_str(), &self.client).await;
         let html = page.get_html();
 
         if let Some(reason) = page.error_status.as_ref().filter(|_| html.is_empty()) {
-            return Err(FetchError::Request {
-                url: url.into(),
-                reason: reason.clone(),
-            });
+            return Err(EngineError::Failed(reason.clone()));
         }
         // Checked before the status: spider relabels a successful answer without content as 504.
         if is_blank(&html) {
-            return Err(FetchError::Empty { url: url.into() });
+            return Err(EngineError::Empty);
         }
         if !page.status_code.is_success() {
-            return Err(FetchError::Status {
-                url: url.into(),
-                status: page.status_code.as_u16(),
-            });
+            return Err(EngineError::Status(page.status_code.as_u16()));
         }
 
         let final_url = Url::parse(page.get_url_final())
             .map_err(|_| GuardError::Invalid(page.get_url_final().to_owned()))?;
-        Ok(FetchedPage { html, final_url })
+        Ok(FetchedPage {
+            html,
+            final_url,
+            engine: Engine::Http,
+        })
     }
 }
 
@@ -115,13 +99,11 @@ fn is_blank(html: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_server {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::*;
-
-    const PAGE: &str = "<html><head><title>Local page</title></head><body><p>Hello from the test server.</p></body></html>";
+    pub const PAGE: &str = "<html><head><title>Local page</title></head><body><p>Hello from the test server.</p></body></html>";
 
     fn response(status: &str, extra_header: &str, body: &str) -> String {
         format!(
@@ -131,7 +113,7 @@ mod tests {
     }
 
     /// Serves a handful of fixed routes on the loopback interface and returns its origin.
-    async fn spawn_server() -> String {
+    pub async fn spawn() -> String {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a loopback port is free");
@@ -165,62 +147,69 @@ mod tests {
                         _ => response("404 Not Found", "", "<html><body>missing</body></html>"),
                     };
                     // The client may hang up first; the test asserts on what it received.
-                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _sent = stream.write_all(reply.as_bytes()).await;
                 });
             }
         });
         origin
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     fn loopback_fetcher() -> HttpFetcher {
-        HttpFetcher::with_policy(AddressPolicy::PublicAndLoopback).expect("the client builds")
+        HttpFetcher::new(AddressPolicy::PublicAndLoopback).expect("the client builds")
+    }
+
+    fn address(origin: &str, path: &str) -> Url {
+        Url::parse(&format!("{origin}{path}")).expect("test address parses")
     }
 
     #[tokio::test]
-    async fn the_default_fetcher_refuses_this_machine() {
-        let origin = spawn_server().await;
-        let fetcher = HttpFetcher::new().expect("the client builds");
+    async fn the_public_fetcher_refuses_this_machine() {
+        let origin = test_server::spawn().await;
+        let fetcher = HttpFetcher::new(AddressPolicy::PublicOnly).expect("the client builds");
         let error = fetcher
-            .fetch(&origin)
+            .fetch(&address(&origin, "/"))
             .await
             .expect_err("loopback must be refused");
         assert!(
-            matches!(error, FetchError::Guard(GuardError::PrivateAddress(_))),
+            matches!(error, EngineError::Guard(GuardError::PrivateAddress(_))),
             "got {error}"
         );
     }
 
     #[tokio::test]
-    async fn the_default_fetcher_refuses_host_names_of_this_machine() {
-        let origin = spawn_server().await;
-        let fetcher = HttpFetcher::new().expect("the client builds");
-        let by_name = origin.replace("127.0.0.1", "localhost");
+    async fn the_public_fetcher_cannot_connect_to_a_host_name_of_this_machine() {
+        let origin = test_server::spawn().await;
+        let fetcher = HttpFetcher::new(AddressPolicy::PublicOnly).expect("the client builds");
+        let by_name = address(&origin.replace("127.0.0.1", "localhost"), "/");
         let error = fetcher
             .fetch(&by_name)
             .await
-            .expect_err("localhost must be refused");
-        assert!(
-            matches!(&error, FetchError::Guard(GuardError::PrivateAddress(host)) if host == "localhost"),
-            "got {error}"
-        );
+            .expect_err("localhost must not be reached");
+        assert!(matches!(error, EngineError::Failed(_)), "got {error}");
     }
 
     #[tokio::test]
     async fn a_page_is_fetched() {
-        let origin = spawn_server().await;
+        let origin = test_server::spawn().await;
         let page = loopback_fetcher()
-            .fetch(&origin)
+            .fetch(&address(&origin, "/"))
             .await
             .expect("the page is served");
         assert_eq!(page.final_url.as_str(), format!("{origin}/"));
+        assert_eq!(page.engine, Engine::Http);
         assert!(page.html.contains("Hello from the test server."));
     }
 
     #[tokio::test]
     async fn redirects_are_followed_to_the_final_address() {
-        let origin = spawn_server().await;
+        let origin = test_server::spawn().await;
         let page = loopback_fetcher()
-            .fetch(&format!("{origin}/redirect"))
+            .fetch(&address(&origin, "/redirect"))
             .await
             .expect("the redirect is followed");
         assert_eq!(page.final_url.path(), "/final");
@@ -229,39 +218,33 @@ mod tests {
 
     #[tokio::test]
     async fn a_redirect_to_a_private_address_is_refused() {
-        let origin = spawn_server().await;
+        let origin = test_server::spawn().await;
         let error = loopback_fetcher()
-            .fetch(&format!("{origin}/to-private"))
+            .fetch(&address(&origin, "/to-private"))
             .await
             .expect_err("10.0.0.1 must be refused");
-        assert!(matches!(error, FetchError::Request { .. }), "got {error}");
+        assert!(matches!(error, EngineError::Failed(_)), "got {error}");
     }
 
     #[tokio::test]
     async fn an_http_error_is_reported_with_its_status() {
-        let origin = spawn_server().await;
+        let origin = test_server::spawn().await;
         let error = loopback_fetcher()
-            .fetch(&format!("{origin}/missing"))
+            .fetch(&address(&origin, "/missing"))
             .await
             .expect_err("404 is an error");
-        assert!(
-            matches!(error, FetchError::Status { status: 404, .. }),
-            "got {error}"
-        );
+        assert!(matches!(error, EngineError::Status(404)), "got {error}");
     }
 
     #[tokio::test]
     async fn an_empty_page_is_an_error() {
-        let origin = spawn_server().await;
+        let origin = test_server::spawn().await;
         for path in ["/blank", "/shell"] {
             let error = loopback_fetcher()
-                .fetch(&format!("{origin}{path}"))
+                .fetch(&address(&origin, path))
                 .await
                 .expect_err("a page without content is an error");
-            assert!(
-                matches!(error, FetchError::Empty { .. }),
-                "{path}: got {error}"
-            );
+            assert!(matches!(error, EngineError::Empty), "{path}: got {error}");
         }
     }
 }

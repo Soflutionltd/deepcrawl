@@ -78,16 +78,27 @@ pub fn extract(
     }
 
     let full_html = document.html().to_string();
-    let content_html = if options.main_content_only {
-        main_content(&full_html, page_url).unwrap_or(full_html)
+    let whole_page = to_markdown(&full_html, options.main_content_only)?;
+    let markdown = if options.main_content_only {
+        match main_content(&full_html, page_url) {
+            Some(article_html) => {
+                let article = to_markdown(&article_html, true)?;
+                if is_the_main_content(&article, &whole_page) {
+                    article
+                } else {
+                    whole_page
+                }
+            }
+            None => whole_page,
+        }
     } else {
-        full_html
+        whole_page
     };
 
     Ok(Extracted {
         title,
         description,
-        markdown: to_markdown(&content_html, options.main_content_only)?,
+        markdown,
         links: if options.include_links {
             unique(links)
         } else {
@@ -113,6 +124,23 @@ fn main_content(html: &str, page_url: &Url) -> Option<String> {
     let article = readability.parse().ok()?;
     let content = article.content.to_string();
     (!content.trim().is_empty()).then_some(content)
+}
+
+/// An article this long is trusted as the content of its page.
+const TRUSTED_ARTICLE_LENGTH: usize = 2000;
+/// A shorter one must be at least this share of the page, as one part in N.
+const ARTICLE_SHARE: usize = 4;
+
+/// Guards against an "article" that is only a fragment of the page.
+///
+/// On a feed or a search page the article detector can settle on one small block,
+/// a cookie notice for instance, and drop everything else. Losing the content is
+/// worse than keeping some navigation, so a small article that is also a small
+/// share of the page is not believed.
+fn is_the_main_content(article: &str, whole_page: &str) -> bool {
+    let article_length = article.chars().count();
+    article_length >= TRUSTED_ARTICLE_LENGTH
+        || article_length * ARTICLE_SHARE >= whole_page.chars().count()
 }
 
 fn to_markdown(html: &str, drop_navigation: bool) -> Result<String, ExtractError> {
@@ -259,6 +287,43 @@ mod tests {
         assert!(extracted.markdown.contains("```"), "{}", extracted.markdown);
         assert!(
             !extracted.markdown.contains("About the site"),
+            "{}",
+            extracted.markdown
+        );
+    }
+
+    #[test]
+    fn a_small_fragment_is_not_taken_for_the_content_of_a_long_page() {
+        let notice = "We use cookies. ".repeat(20);
+        let feed = "A post in the feed with its title and its first lines. ".repeat(400);
+        assert!(!is_the_main_content(&notice, &feed));
+        // A short article that is most of its page is the content.
+        assert!(is_the_main_content(&notice, &notice.repeat(3)));
+        // A long article is trusted even on a page several times its size.
+        assert!(is_the_main_content(
+            &"An article paragraph. ".repeat(120),
+            &feed
+        ));
+    }
+
+    #[test]
+    fn a_feed_whose_detected_article_is_a_cookie_notice_keeps_its_posts() {
+        let posts: String = (0..60)
+            .map(|index| {
+                format!(
+                    "<div class=\"post\"><h3><a href=\"/post/{index}\">Post number {index} about borrowing</a></h3><span>42 comments</span></div>"
+                )
+            })
+            .collect();
+        let notice = "<article><p>This site uses cookies and similar technologies to keep the website running properly, to prevent fraud and abuse, and to monitor how the site is used and how it performs for its visitors.</p><p>If you accept all, cookies are also used to personalise recommendations, to measure the performance of campaigns, and to develop and improve new features and services for everyone.</p></article>";
+        let html = format!(
+            "<html><head><title>Feed</title></head><body><main>{posts}</main>{notice}</body></html>"
+        );
+        let extracted = extract(&html, &page_url(), everything()).expect("the feed converts");
+        assert!(
+            extracted
+                .markdown
+                .contains("Post number 59 about borrowing"),
             "{}",
             extracted.markdown
         );

@@ -1,0 +1,380 @@
+//! Reads a page with the cheapest engine that gets its content: a plain request,
+//! then Moli, then Chrome. An engine is only tried when the one before it failed
+//! or came back with a page that does not look like the real content.
+
+use url::Url;
+
+use super::chrome::ChromeFetcher;
+use super::http::{ClientError, HttpFetcher};
+use super::moli::{MOLI_PATH_VARIABLE, MoliFetcher};
+use super::{Engine, EngineError, FetchedPage};
+use crate::extract::{ExtractOptions, Extracted, extract};
+use crate::guard::{AddressPolicy, GuardError, check_host, parse_url};
+
+/// Below this many characters of markdown, a page may be a JavaScript shell: the next engine is asked.
+const THIN_LIMIT: usize = 500;
+/// Anti-bot pages are short; a long page that merely mentions a captcha is not one.
+const CHALLENGE_LIMIT: usize = 2000;
+/// A short page naming cookies this many times is a consent screen, not the content.
+const CONSENT_MENTIONS: usize = 3;
+const CHALLENGE_MARKERS: [&str; 13] = [
+    "just a moment",
+    "verify you are human",
+    "verifying you are human",
+    "are you a robot",
+    "not a robot",
+    "captcha",
+    "access denied",
+    "unusual traffic",
+    "pardon our interruption",
+    "request blocked",
+    "attention required",
+    "enable javascript",
+    "javascript is not available",
+];
+
+/// Where the ladder starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The plain request first.
+    Request,
+    /// Straight to the engines that run JavaScript.
+    Browser,
+}
+
+impl Start {
+    fn rungs(self) -> &'static [Engine] {
+        match self {
+            Self::Request => &[Engine::Http, Engine::Moli, Engine::Chrome],
+            Self::Browser => &[Engine::Moli, Engine::Chrome],
+        }
+    }
+}
+
+/// A page that was read, and by what.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    pub page_url: Url,
+    pub engine: Engine,
+    pub extracted: Extracted,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error(transparent)]
+    Guard(#[from] GuardError),
+    #[error("{url} could not be read ({attempts})")]
+    Unreadable { url: String, attempts: String },
+}
+
+/// What one engine's page looks like once converted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quality {
+    Full,
+    /// Real text, but so little that a later engine may see more.
+    Thin,
+    /// A short page that is mostly about cookies: the consent screen shown instead of the content.
+    ConsentWall,
+    Challenge,
+    NoText,
+}
+
+/// A reading kept in case no engine does better.
+#[derive(Debug)]
+struct Fallback {
+    reading: Reading,
+    quality: Quality,
+}
+
+#[derive(Debug)]
+enum Step {
+    Return(Reading),
+    Keep(Fallback),
+}
+
+/// Decides what a short reading is worth next to the one already kept.
+fn weigh(kept: Option<Fallback>, reading: Reading, quality: Quality) -> Step {
+    let newcomer = Fallback { reading, quality };
+    let Some(kept) = kept else {
+        return Step::Keep(newcomer);
+    };
+    let length = |fallback: &Fallback| fallback.reading.extracted.markdown.chars().count();
+    match (kept.quality, quality) {
+        // Any real text beats a consent screen; a second consent screen changes nothing.
+        (Quality::ConsentWall, Quality::ConsentWall) => Step::Keep(kept),
+        (Quality::ConsentWall, _) => Step::Keep(newcomer),
+        (_, Quality::ConsentWall) => Step::Keep(kept),
+        _ if saw_more(length(&kept), length(&newcomer)) => Step::Keep(newcomer),
+        // Two engines agree the page is short: it is short, the lighter engine's reading stands.
+        _ => Step::Return(kept.reading),
+    }
+}
+
+fn judge(markdown: &str) -> Quality {
+    let length = markdown.chars().count();
+    if length == 0 {
+        return Quality::NoText;
+    }
+    if length < CHALLENGE_LIMIT {
+        let lowered = markdown.to_lowercase();
+        if CHALLENGE_MARKERS
+            .iter()
+            .any(|marker| lowered.contains(marker))
+        {
+            return Quality::Challenge;
+        }
+        if lowered.matches("cookie").count() >= CONSENT_MENTIONS {
+            return Quality::ConsentWall;
+        }
+    }
+    if length < THIN_LIMIT {
+        Quality::Thin
+    } else {
+        Quality::Full
+    }
+}
+
+/// True when a heavier engine saw clearly more of a thin page than the engine before it.
+fn saw_more(previous_length: usize, length: usize) -> bool {
+    length * 10 > previous_length * 12
+}
+
+pub struct Ladder {
+    policy: AddressPolicy,
+    http: HttpFetcher,
+    moli: Option<MoliFetcher>,
+    chrome: ChromeFetcher,
+}
+
+impl Ladder {
+    pub fn new() -> Result<Self, ClientError> {
+        let policy = AddressPolicy::PublicOnly;
+        Ok(Self {
+            policy,
+            http: HttpFetcher::new(policy)?,
+            moli: MoliFetcher::locate(),
+            chrome: ChromeFetcher::new(policy),
+        })
+    }
+
+    /// Quits the browser this ladder may have started.
+    pub async fn shutdown(&self) {
+        self.chrome.shutdown().await;
+    }
+
+    pub async fn read(
+        &self,
+        raw_url: &str,
+        options: ExtractOptions,
+        start: Start,
+    ) -> Result<Reading, ReadError> {
+        let url = parse_url(raw_url, self.policy)?;
+        check_host(&url, self.policy).await?;
+
+        let mut attempts = Vec::new();
+        let mut kept: Option<Fallback> = None;
+        for engine in start.rungs() {
+            let page = match self.fetch_with(*engine, &url).await {
+                Ok(page) => page,
+                Err(EngineError::Guard(refusal)) => return Err(refusal.into()),
+                Err(error) => {
+                    attempts.push(format!("{engine}: {error}"));
+                    continue;
+                }
+            };
+            let extracted = match extract(&page.html, &page.final_url, options) {
+                Ok(extracted) => extracted,
+                Err(error) => {
+                    attempts.push(format!("{engine}: {error}"));
+                    continue;
+                }
+            };
+            let reading = Reading {
+                page_url: page.final_url,
+                engine: page.engine,
+                extracted,
+            };
+            match judge(&reading.extracted.markdown) {
+                Quality::Full => return Ok(reading),
+                Quality::Challenge => attempts.push(format!("{engine}: anti-bot page")),
+                Quality::NoText => attempts.push(format!("{engine}: no text")),
+                quality @ (Quality::Thin | Quality::ConsentWall) => {
+                    match weigh(kept.take(), reading, quality) {
+                        Step::Return(reading) => return Ok(reading),
+                        Step::Keep(fallback) => kept = Some(fallback),
+                    }
+                }
+            }
+        }
+
+        match kept {
+            Some(fallback) => Ok(fallback.reading),
+            None => Err(ReadError::Unreadable {
+                url: url.into(),
+                attempts: attempts.join("; "),
+            }),
+        }
+    }
+
+    async fn fetch_with(&self, engine: Engine, url: &Url) -> Result<FetchedPage, EngineError> {
+        match engine {
+            Engine::Http => self.http.fetch(url).await,
+            Engine::Moli => match &self.moli {
+                Some(moli) => moli.fetch(url).await,
+                None => Err(EngineError::Unavailable(format!(
+                    "moli is not on the PATH and {MOLI_PATH_VARIABLE} is not set"
+                ))),
+            },
+            Engine::Chrome => self.chrome.fetch(url).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_page_is_full_even_when_it_mentions_a_captcha() {
+        let article = format!(
+            "How a captcha works. {}",
+            "Readers solve a puzzle. ".repeat(120)
+        );
+        assert_eq!(judge(&article), Quality::Full);
+    }
+
+    #[test]
+    fn short_challenge_pages_are_recognised() {
+        for page in [
+            "Just a moment...\n\nChecking your browser before accessing the site.",
+            "Access Denied\n\nYou don't have permission to access this server.",
+            "Please enable JavaScript to continue using this application.",
+            "Saisissez les caractères ci-dessous. CAPTCHA",
+        ] {
+            assert_eq!(judge(page), Quality::Challenge, "{page}");
+        }
+    }
+
+    #[test]
+    fn short_pages_are_thin_and_empty_ones_have_no_text() {
+        assert_eq!(
+            judge("This domain is for use in documentation examples."),
+            Quality::Thin
+        );
+        assert_eq!(judge(""), Quality::NoText);
+        assert_eq!(judge(&"word ".repeat(100)), Quality::Full);
+    }
+
+    fn reading(engine: Engine, markdown: &str) -> Reading {
+        Reading {
+            page_url: Url::parse("https://example.org/").expect("test address parses"),
+            engine,
+            extracted: Extracted {
+                title: String::new(),
+                description: String::new(),
+                markdown: markdown.to_owned(),
+                links: Vec::new(),
+                images: Vec::new(),
+            },
+        }
+    }
+
+    fn keep(engine: Engine, markdown: &str, quality: Quality) -> Option<Fallback> {
+        Some(Fallback {
+            reading: reading(engine, markdown),
+            quality,
+        })
+    }
+
+    #[test]
+    fn a_short_page_about_cookies_is_a_consent_screen() {
+        let wall = "Let us know your cookie preferences. We use cookies to run the site. Accept all cookies?";
+        assert_eq!(judge(wall), Quality::ConsentWall);
+        assert_eq!(judge("We bake one cookie a day."), Quality::Thin);
+    }
+
+    #[test]
+    fn the_first_short_reading_is_kept_and_the_next_engine_asked() {
+        let step = weigh(None, reading(Engine::Http, "short"), Quality::Thin);
+        assert!(matches!(step, Step::Keep(fallback) if fallback.reading.engine == Engine::Http));
+    }
+
+    #[test]
+    fn two_engines_agreeing_on_a_short_page_end_the_climb() {
+        let kept = keep(Engine::Http, "a short page", Quality::Thin);
+        let step = weigh(kept, reading(Engine::Moli, "a short page!"), Quality::Thin);
+        assert!(matches!(step, Step::Return(reading) if reading.engine == Engine::Http));
+    }
+
+    #[test]
+    fn a_reading_with_clearly_more_text_replaces_the_kept_one() {
+        let kept = keep(Engine::Http, "shell", Quality::Thin);
+        let step = weigh(
+            kept,
+            reading(Engine::Moli, "the rendered page with its text"),
+            Quality::Thin,
+        );
+        assert!(matches!(step, Step::Keep(fallback) if fallback.reading.engine == Engine::Moli));
+    }
+
+    #[test]
+    fn real_text_beats_a_consent_screen_whatever_their_lengths() {
+        let wall = "cookies cookies cookies and a long explanation of them";
+        let step = weigh(
+            keep(Engine::Moli, wall, Quality::ConsentWall),
+            reading(Engine::Chrome, "the page"),
+            Quality::Thin,
+        );
+        assert!(matches!(step, Step::Keep(fallback) if fallback.reading.engine == Engine::Chrome));
+
+        let step = weigh(
+            keep(Engine::Http, "the page", Quality::Thin),
+            reading(Engine::Moli, wall),
+            Quality::ConsentWall,
+        );
+        assert!(matches!(step, Step::Keep(fallback) if fallback.reading.engine == Engine::Http));
+    }
+
+    #[test]
+    fn a_heavier_engine_must_see_clearly_more_to_replace_a_reading() {
+        assert!(!saw_more(130, 130));
+        assert!(!saw_more(130, 150));
+        assert!(saw_more(130, 400));
+        assert!(saw_more(0, 1));
+    }
+
+    #[test]
+    fn the_browser_start_skips_the_plain_request() {
+        assert_eq!(
+            Start::Request.rungs(),
+            [Engine::Http, Engine::Moli, Engine::Chrome]
+        );
+        assert_eq!(Start::Browser.rungs(), [Engine::Moli, Engine::Chrome]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_address_is_never_handed_to_an_engine() {
+        let ladder = Ladder::new().expect("the ladder builds");
+        let options = ExtractOptions {
+            main_content_only: true,
+            include_links: true,
+            include_images: true,
+        };
+        for refused in [
+            "http://127.0.0.1:5173/",
+            "http://localhost:5173/",
+            "file:///etc/hosts",
+        ] {
+            for start in [Start::Request, Start::Browser] {
+                let error = ladder
+                    .read(refused, options, start)
+                    .await
+                    .expect_err("the address is refused");
+                assert!(
+                    matches!(error, ReadError::Guard(_)),
+                    "{refused}: got {error}"
+                );
+            }
+        }
+    }
+}
