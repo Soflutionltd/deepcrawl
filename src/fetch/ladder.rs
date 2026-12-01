@@ -5,11 +5,12 @@
 use url::Url;
 
 use super::chrome::{ChromeFetcher, Screenshot, Shot};
-use super::http::{ClientError, HttpFetcher};
+use super::http::{ClientError, Fetched, HttpFetcher};
 use super::moli::MoliFetcher;
-use super::{Engine, EngineError, FetchedPage};
+use super::{Engine, EngineError};
 use crate::extract::{ExtractOptions, Extracted, extract};
 use crate::guard::{AddressPolicy, GuardError, check_host, parse_url};
+use crate::pdf::{PdfError, PdfReader};
 
 /// Below this many characters of markdown, a page may be a JavaScript shell: the next engine is asked.
 const THIN_LIMIT: usize = 500;
@@ -214,6 +215,7 @@ pub struct Ladder {
     moli: Option<MoliFetcher>,
     /// Always present outside the tests.
     chrome: Option<ChromeFetcher>,
+    pdf: Option<PdfReader>,
 }
 
 impl Ladder {
@@ -227,6 +229,7 @@ impl Ladder {
             http: HttpFetcher::new(policy)?,
             moli: MoliFetcher::embedded(policy),
             chrome: Some(ChromeFetcher::new(policy)),
+            pdf: PdfReader::embedded(),
         })
     }
 
@@ -238,6 +241,7 @@ impl Ladder {
             http: HttpFetcher::new(policy)?,
             moli: None,
             chrome: None,
+            pdf: None,
         })
     }
 
@@ -281,7 +285,17 @@ impl Ladder {
         let mut kept: Option<Fallback> = None;
         for engine in start.rungs() {
             let page = match self.fetch_with(*engine, &url).await {
-                Ok(page) => page,
+                Ok(Fetched::Page(page)) => page,
+                // A document, not a page: no browser would read it better.
+                Ok(Fetched::Pdf { bytes, final_url }) => {
+                    return match self.read_pdf(&bytes, final_url).await {
+                        Ok(read) => Ok(read),
+                        Err(error) => Err(ReadError::Unreadable {
+                            url: url.into(),
+                            attempts: format!("{engine}: {error}"),
+                        }),
+                    };
+                }
                 Err(EngineError::Guard(refusal)) => return Err(refusal.into()),
                 Err(error) => {
                     attempts.push(format!("{engine}: {error}"));
@@ -354,21 +368,58 @@ impl Ladder {
         }
     }
 
-    async fn fetch_with(&self, engine: Engine, url: &Url) -> Result<FetchedPage, EngineError> {
+    async fn fetch_with(&self, engine: Engine, url: &Url) -> Result<Fetched, EngineError> {
         match engine {
-            Engine::Http => self.http.fetch(url).await,
+            Engine::Http => self.http.fetch_any(url).await,
             Engine::Moli => match &self.moli {
-                Some(moli) => moli.fetch(url).await,
+                Some(moli) => moli.fetch(url).await.map(Fetched::Page),
                 None => Err(EngineError::Unavailable(
                     "this program could not find its own executable".to_owned(),
                 )),
             },
             Engine::Chrome => match &self.chrome {
-                Some(chrome) => chrome.fetch(url).await,
+                Some(chrome) => chrome.fetch(url).await.map(Fetched::Page),
                 None => Err(EngineError::Unavailable("turned off".to_owned())),
             },
         }
     }
+
+    /// The text of a PDF as a reading, with a plain HTML copy for callers that keep pages.
+    async fn read_pdf(&self, bytes: &[u8], final_url: Url) -> Result<(Reading, String), PdfError> {
+        let reader = self.pdf.as_ref().ok_or_else(|| {
+            PdfError::Unavailable("this program could not find its own executable".to_owned())
+        })?;
+        let markdown = reader.read(bytes).await?;
+        let title = final_url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .unwrap_or_default()
+            .to_owned();
+        let html = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body><pre>{}</pre></body></html>",
+            escape_html(&title),
+            escape_html(&markdown)
+        );
+        let reading = Reading {
+            page_url: final_url,
+            engine: Engine::Http,
+            extracted: Extracted {
+                title,
+                description: String::new(),
+                markdown,
+                links: Vec::new(),
+                images: Vec::new(),
+            },
+            caveat: None,
+        };
+        Ok((reading, html))
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[cfg(test)]

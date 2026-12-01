@@ -54,6 +54,7 @@ and whether they may copy that site. It stops after 150 seconds; the same call a
 Engines, tried in this order, each only when the one before failed or returned an empty, very short or anti-bot page: \
 http (one request, no JavaScript), moli (headless engine that runs JavaScript), chrome (the Chrome installed on this machine, headless, one page at a time). \
 jsRender: true skips http; use it when a page came back without the part you need, not by default.\n\
+A PDF at the address is read as text by the plain request, with a \"## Page n\" section per page; a scanned PDF has no text and comes back as an error. jsRender does not apply to PDFs.\n\
 A result with a \"Warning:\" line under its engine is a short page no engine could confirm, often an error page, a consent screen or an empty JavaScript shell: \
 tell the user the page was not really read instead of answering from it.\n\
 At most maxChars characters of markdown come back per call (60000 by default); a longer page ends with the offset to pass to read the rest.\n\

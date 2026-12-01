@@ -11,6 +11,7 @@ use url::Url;
 
 use super::{Engine, EngineError, FetchedPage};
 use crate::guard::{AddressPolicy, GuardError, GuardedResolver, check_url};
+use crate::pdf::looks_like_pdf;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -20,6 +21,17 @@ const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 #[derive(Debug, thiserror::Error)]
 #[error("the HTTP client could not be built: {0}")]
 pub struct ClientError(String);
+
+/// What one request brought back.
+#[derive(Debug, Clone)]
+pub enum Fetched {
+    Page(FetchedPage),
+    /// A PDF document, as the bytes the server sent.
+    Pdf {
+        bytes: Vec<u8>,
+        final_url: Url,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpFetcher {
@@ -66,10 +78,34 @@ impl HttpFetcher {
         Ok(Self { client, policy })
     }
 
+    /// Fetches a page. A PDF at that address is an error here: see [`HttpFetcher::fetch_any`].
+    #[cfg(test)]
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, EngineError> {
+        match self.fetch_any(url).await? {
+            Fetched::Page(page) => Ok(page),
+            Fetched::Pdf { .. } => Err(EngineError::Failed(
+                "a PDF document, not a web page".to_owned(),
+            )),
+        }
+    }
+
+    /// Fetches what is at the address: a page, or the PDF document served there.
+    pub async fn fetch_any(&self, url: &Url) -> Result<Fetched, EngineError> {
         // A literal address never goes through the resolver, so it is checked here.
         check_url(url, self.policy)?;
         let page = Page::new_page(url.as_str(), &self.client).await;
+        let final_url = || {
+            Url::parse(page.get_url_final())
+                .map_err(|_| GuardError::Invalid(page.get_url_final().to_owned()))
+        };
+        if let Some(bytes) = page.get_bytes().filter(|bytes| looks_like_pdf(bytes))
+            && page.status_code.is_success()
+        {
+            return Ok(Fetched::Pdf {
+                bytes: bytes.to_vec(),
+                final_url: final_url()?,
+            });
+        }
         let html = page.get_html();
 
         if let Some(reason) = page.error_status.as_ref().filter(|_| html.is_empty()) {
@@ -83,13 +119,11 @@ impl HttpFetcher {
             return Err(EngineError::Status(page.status_code.as_u16()));
         }
 
-        let final_url = Url::parse(page.get_url_final())
-            .map_err(|_| GuardError::Invalid(page.get_url_final().to_owned()))?;
-        Ok(FetchedPage {
+        Ok(Fetched::Page(FetchedPage {
             html,
-            final_url,
+            final_url: final_url()?,
             engine: Engine::Http,
-        })
+        }))
     }
 
     /// Fetches a document that is not a page (robots.txt, a sitemap) as the bytes the server sent.
@@ -245,6 +279,13 @@ pub(crate) mod test_server {
             "/clone/more.css" => typed_response("200 OK", "text/css", "", b"p { color: #333 }\n"),
             "/clone/fonts/a.woff2" => typed_response("200 OK", "font/woff2", "", b"wOF2\x00\x01\xff\xfe"),
             "/clone/logo.png" => typed_response("200 OK", "image/png", "", LOGO_BYTES),
+            // Served without the extension and under a wrong type: only its bytes say what it is.
+            "/report" => typed_response(
+                "200 OK",
+                "application/octet-stream",
+                "",
+                &crate::pdf::tests::sample_pdf("Quarterly report"),
+            ),
             _ => return None,
         })
     }
@@ -306,6 +347,30 @@ mod tests {
 
     fn address(origin: &str, path: &str) -> Url {
         Url::parse(&format!("{origin}{path}")).expect("test address parses")
+    }
+
+    #[tokio::test]
+    async fn a_pdf_is_handed_over_as_a_document_whatever_the_server_calls_it() {
+        let origin = test_server::spawn().await;
+        let fetcher =
+            HttpFetcher::new(AddressPolicy::PublicAndLoopback).expect("the client builds");
+        let report = address(&origin, "/report");
+        match fetcher
+            .fetch_any(&report)
+            .await
+            .expect("the file is served")
+        {
+            Fetched::Pdf { bytes, final_url } => {
+                assert_eq!(bytes, crate::pdf::tests::sample_pdf("Quarterly report"));
+                assert_eq!(final_url, report);
+            }
+            Fetched::Page(page) => panic!("read as a page: {}", page.html),
+        }
+        let error = fetcher
+            .fetch(&report)
+            .await
+            .expect_err("a PDF is not a page");
+        assert_eq!(error.to_string(), "a PDF document, not a web page");
     }
 
     #[tokio::test]

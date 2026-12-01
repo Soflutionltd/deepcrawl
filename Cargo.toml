@@ -20,6 +20,7 @@ flate2 = "1"
 futures = "0.3"
 hex = "0.4.3"
 html-to-markdown-rs = "3.24.0"
+pdf-extract = "0.12.1"
 # The Moli browser engine, compiled in. It is not published on crates.io: pinned to the commit of its v1.1.28 release.
 moli = { git = "https://github.com/lexmount/moli", rev = "95948200df1bfa269c2f60a7c570bef1b8b247ab" }
 quick-xml = "0.41.0"
