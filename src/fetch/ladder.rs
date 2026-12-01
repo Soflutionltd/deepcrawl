@@ -134,6 +134,15 @@ fn judge(markdown: &str) -> Quality {
     }
 }
 
+/// True when the server itself said the page does not exist.
+///
+/// Chrome does not report the status of what it loads: asked for such a page, it would
+/// bring back the site's "not found" page and pass it off as the content. Blocking
+/// layers answer 403, 429 or 503, which still send the request to the next engine.
+fn page_is_gone(error: &EngineError) -> bool {
+    matches!(error, EngineError::Status(404 | 410))
+}
+
 /// True when a heavier engine saw clearly more of a thin page than the engine before it.
 fn saw_more(previous_length: usize, length: usize) -> bool {
     length * 10 > previous_length * 12
@@ -205,6 +214,9 @@ impl Ladder {
                 Err(EngineError::Guard(refusal)) => return Err(refusal.into()),
                 Err(error) => {
                     attempts.push(format!("{engine}: {error}"));
+                    if page_is_gone(&error) {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -379,6 +391,49 @@ mod tests {
             [Engine::Http, Engine::Moli, Engine::Chrome]
         );
         assert_eq!(Start::Browser.rungs(), [Engine::Moli, Engine::Chrome]);
+    }
+
+    #[test]
+    fn only_a_missing_page_ends_the_climb() {
+        assert!(page_is_gone(&EngineError::Status(404)));
+        assert!(page_is_gone(&EngineError::Status(410)));
+        for blocked in [403, 429, 500, 503] {
+            assert!(!page_is_gone(&EngineError::Status(blocked)), "{blocked}");
+        }
+        assert!(!page_is_gone(&EngineError::Empty));
+    }
+
+    #[tokio::test]
+    async fn a_page_the_server_says_is_missing_is_not_asked_of_the_next_engine() {
+        let origin = crate::fetch::http::test_server::spawn().await;
+        let ladder =
+            Ladder::request_only(AddressPolicy::PublicAndLoopback).expect("the ladder builds");
+        let options = ExtractOptions {
+            main_content_only: true,
+            include_links: true,
+            include_images: true,
+        };
+        let missing = format!("{origin}/missing");
+        let error = ladder
+            .read(&missing, options, Start::Request)
+            .await
+            .expect_err("the page does not exist");
+        assert_eq!(
+            error.to_string(),
+            format!("{missing} could not be read (http: HTTP 404)")
+        );
+
+        // An empty answer is not a verdict on the page: the other engines are asked.
+        let blank = format!("{origin}/blank");
+        let error = ladder
+            .read(&blank, options, Start::Request)
+            .await
+            .expect_err("the page is empty");
+        assert!(error.to_string().contains("moli: not available"), "{error}");
+        assert!(
+            error.to_string().contains("chrome: not available"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
