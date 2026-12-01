@@ -34,7 +34,7 @@ const CHALLENGE_MARKERS: [&str; 13] = [
 ];
 
 /// Where the ladder starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Start {
     /// The plain request first.
     Request,
@@ -143,23 +143,49 @@ pub struct Ladder {
     policy: AddressPolicy,
     http: HttpFetcher,
     moli: Option<MoliFetcher>,
-    chrome: ChromeFetcher,
+    /// Always present outside the tests.
+    chrome: Option<ChromeFetcher>,
 }
 
 impl Ladder {
     pub fn new() -> Result<Self, ClientError> {
-        let policy = AddressPolicy::PublicOnly;
+        Self::with_policy(AddressPolicy::PublicOnly)
+    }
+
+    pub fn with_policy(policy: AddressPolicy) -> Result<Self, ClientError> {
         Ok(Self {
             policy,
             http: HttpFetcher::new(policy)?,
             moli: MoliFetcher::locate(),
-            chrome: ChromeFetcher::new(policy),
+            chrome: Some(ChromeFetcher::new(policy)),
+        })
+    }
+
+    /// A ladder with its first rung only, so that a test never starts a browser.
+    #[cfg(test)]
+    pub fn request_only(policy: AddressPolicy) -> Result<Self, ClientError> {
+        Ok(Self {
+            policy,
+            http: HttpFetcher::new(policy)?,
+            moli: None,
+            chrome: None,
         })
     }
 
     /// Quits the browser this ladder may have started.
     pub async fn shutdown(&self) {
-        self.chrome.shutdown().await;
+        if let Some(chrome) = &self.chrome {
+            chrome.shutdown().await;
+        }
+    }
+
+    pub fn policy(&self) -> AddressPolicy {
+        self.policy
+    }
+
+    /// The plain-request engine, for documents that are not pages: robots.txt, sitemaps.
+    pub fn http(&self) -> &HttpFetcher {
+        &self.http
     }
 
     pub async fn read(
@@ -225,7 +251,10 @@ impl Ladder {
                     "moli is not on the PATH and {MOLI_PATH_VARIABLE} is not set"
                 ))),
             },
-            Engine::Chrome => self.chrome.fetch(url).await,
+            Engine::Chrome => match &self.chrome {
+                Some(chrome) => chrome.fetch(url).await,
+                None => Err(EngineError::Unavailable("turned off".to_owned())),
+            },
         }
     }
 }

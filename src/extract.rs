@@ -7,6 +7,7 @@ use dom_smoothie::dom_query::Document;
 use html_to_markdown_rs::{
     CodeBlockStyle, ConversionOptions, HeadingStyle, PreprocessingPreset, convert,
 };
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 #[derive(Debug, thiserror::Error)]
@@ -23,7 +24,7 @@ pub struct ExtractOptions {
     pub include_images: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extracted {
     pub title: String,
     pub description: String,

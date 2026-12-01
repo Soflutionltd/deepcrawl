@@ -1,9 +1,13 @@
 //! deepcrawl: an MCP server that reads public web pages as markdown.
 
+mod cache;
 mod extract;
 mod fetch;
 mod guard;
 mod mcp;
+mod robots;
+mod site;
+mod sitemap;
 
 use rmcp::ServiceExt;
 

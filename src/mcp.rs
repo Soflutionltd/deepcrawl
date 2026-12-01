@@ -8,18 +8,34 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
+use std::time::Duration;
+
+use crate::cache::{Cache, RETENTION};
 use crate::extract::ExtractOptions;
 use crate::fetch::http::ClientError;
 use crate::fetch::ladder::{Ladder, Reading, Start};
+use crate::site::{CRAWL_BUDGET, Crawl, CrawlRequest, Site, SiteMap};
 
 const SERVER_NAME: &str = "deepcrawl-mcp";
 const LISTED_LINKS: usize = 50;
 /// Stays under what MCP clients accept in one tool result.
 const DEFAULT_MAX_CHARS: usize = 60_000;
+const DEFAULT_MAP_URLS: usize = 200;
+const MAX_MAP_URLS: usize = 500;
+const DEFAULT_CRAWL_PAGES: usize = 20;
+const MAX_CRAWL_PAGES: usize = 100;
+const DEFAULT_PAGE_EXCERPT: usize = 2_000;
+const DEFAULT_CACHE_MINUTES: u64 = 60;
+const LISTED_PAGE_IMAGES: usize = 10;
 
 const INSTRUCTIONS: &str = "deepcrawl reads public web pages without an API key and returns them as markdown. \
 It sends no cookies and fills no forms, so it cannot read pages behind a login; use a browser tool for those.\n\
+Usual order: deepcrawl_scrape for one page; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
 deepcrawl_scrape reads one page: title, description, the engine that read it, markdown, then the images and links found on it.\n\
+deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from its sitemaps, robots.txt and the links of the given page. It reads one page, not the site.\n\
+deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
+It leaves alone the pages robots.txt disallows, and stops starting new pages after 90 seconds: the result then says how many are left, \
+and the same call again goes on from there, because pages read in the last hour come from a cache on disk (cacheMinutes: 0 reads everything again).\n\
 Engines, tried in this order, each only when the one before failed or returned an empty, very short or anti-bot page: \
 http (one request, no JavaScript), moli (headless engine that runs JavaScript), chrome (the Chrome installed on this machine, headless, one page at a time). \
 jsRender: true skips http; use it when a page came back without the part you need, not by default.\n\
@@ -57,6 +73,46 @@ pub struct ScrapeRequest {
     pub offset: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MapRequest {
+    #[schemars(description = "URL d'une page du site (http ou https, internet public)")]
+    pub url: String,
+    #[schemars(description = "Nombre maximal d'adresses listées (défaut: 200, max: 500)")]
+    pub max_urls: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CrawlToolRequest {
+    #[schemars(description = "URL de départ du crawl (http ou https, internet public)")]
+    pub url: String,
+    #[schemars(description = "Nombre maximal de pages lues (défaut: 20, max: 100)")]
+    pub max_pages: Option<usize>,
+    #[schemars(
+        description = "Nombre maximal de caractères de markdown retournés par page (défaut: 2000). Le résultat entier ne dépasse pas 60000 caractères de texte"
+    )]
+    pub max_chars_per_page: Option<usize>,
+    #[schemars(description = "Lister les URLs des images de chaque page (défaut: false)")]
+    pub include_images: Option<bool>,
+    #[schemars(
+        description = "Lire chaque page directement avec un moteur qui exécute le JavaScript: bien plus lent (défaut: false)"
+    )]
+    pub js_render: Option<bool>,
+    #[schemars(
+        description = "Âge maximal, en minutes, d'une page reprise du cache disque au lieu d'être relue (défaut: 60, max: 1440, 0: tout relire)"
+    )]
+    pub cache_minutes: Option<u64>,
+}
+
+/// How much of each crawled page is shown.
+#[derive(Debug, Clone, Copy)]
+struct CrawlView {
+    max_chars_per_page: usize,
+    include_images: bool,
+    max_pages: usize,
+}
+
 /// The part of a page's markdown one call returns: long pages are read in several calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Window {
@@ -87,13 +143,16 @@ impl Window {
 #[derive(Clone)]
 pub struct Deepcrawl {
     ladder: Arc<Ladder>,
+    site: Arc<Site>,
     tool_router: ToolRouter<Self>,
 }
 
 impl Deepcrawl {
     pub fn new() -> Result<Self, ClientError> {
+        let ladder = Arc::new(Ladder::new()?);
         Ok(Self {
-            ladder: Arc::new(Ladder::new()?),
+            site: Arc::new(Site::new(Arc::clone(&ladder), Cache::locate())),
+            ladder,
             tool_router: Self::tool_router(),
         })
     }
@@ -134,6 +193,74 @@ impl Deepcrawl {
         match self.ladder.read(&request.url, options, start).await {
             Ok(reading) => {
                 CallToolResult::success(vec![ContentBlock::text(render_scrape(&reading, window))])
+            }
+            Err(error) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
+            }
+        }
+    }
+
+    #[tool(
+        name = "deepcrawl_map",
+        description = "Liste les adresses d'un site à partir de ses sitemaps, de son robots.txt et des liens de la page donnée. Utile avant un crawl pour voir l'étendue du site. Ne lit qu'une page. Sans clé d'API.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn map(&self, Parameters(request): Parameters<MapRequest>) -> CallToolResult {
+        let max_urls = request.max_urls.unwrap_or(DEFAULT_MAP_URLS);
+        if !(1..=MAX_MAP_URLS).contains(&max_urls) {
+            return CallToolResult::error(vec![ContentBlock::text(format!(
+                "Erreur: maxUrls must be between 1 and {MAX_MAP_URLS}"
+            ))]);
+        }
+        match self.site.map(&request.url, max_urls).await {
+            Ok(map) => CallToolResult::success(vec![ContentBlock::text(render_map(&map))]),
+            Err(error) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
+            }
+        }
+    }
+
+    #[tool(
+        name = "deepcrawl_crawl",
+        description = "Parcourt un site en suivant ses liens internes depuis la page donnée et retourne le début de chaque page en markdown. Respecte robots.txt. Les pages déjà lues sont reprises d'un cache disque: relancer le même appel continue un crawl interrompu. Sans clé d'API.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn crawl(&self, Parameters(request): Parameters<CrawlToolRequest>) -> CallToolResult {
+        let view = CrawlView {
+            max_chars_per_page: request.max_chars_per_page.unwrap_or(DEFAULT_PAGE_EXCERPT),
+            include_images: request.include_images.unwrap_or(false),
+            max_pages: request.max_pages.unwrap_or(DEFAULT_CRAWL_PAGES),
+        };
+        let cache_minutes = request.cache_minutes.unwrap_or(DEFAULT_CACHE_MINUTES);
+        let max_cache_minutes = RETENTION.as_secs() / 60;
+        let refusal = if !(1..=MAX_CRAWL_PAGES).contains(&view.max_pages) {
+            Some(format!("maxPages must be between 1 and {MAX_CRAWL_PAGES}"))
+        } else if view.max_chars_per_page == 0 {
+            Some("maxCharsPerPage must be at least 1".to_owned())
+        } else if cache_minutes > max_cache_minutes {
+            Some(format!("cacheMinutes must be at most {max_cache_minutes}"))
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {refusal}"))]);
+        }
+        let crawl = self
+            .site
+            .crawl(CrawlRequest {
+                url: &request.url,
+                max_pages: view.max_pages,
+                start: if request.js_render.unwrap_or(false) {
+                    Start::Browser
+                } else {
+                    Start::Request
+                },
+                max_age: Duration::from_secs(cache_minutes * 60),
+            })
+            .await;
+        match crawl {
+            Ok(crawl) => {
+                CallToolResult::success(vec![ContentBlock::text(render_crawl(&crawl, view))])
             }
             Err(error) => {
                 CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
@@ -191,6 +318,151 @@ fn render_scrape(reading: &Reading, window: Window) -> String {
     sections.join("\n\n")
 }
 
+fn render_map(map: &SiteMap) -> String {
+    let mut summary = vec![
+        format!("**URLs found:** {}", map.found),
+        format!(
+            "**From sitemaps:** {} ({} sitemap files read)",
+            map.from_sitemaps, map.sitemap_files
+        ),
+        format!("**From the links of the page:** {}", map.from_links),
+    ];
+    if map.found > map.urls.len() {
+        summary.push(if map.urls.len() < MAX_MAP_URLS {
+            format!(
+                "Only the first {} are listed: raise maxUrls (up to {MAX_MAP_URLS}) for more.",
+                map.urls.len()
+            )
+        } else {
+            format!(
+                "Only the first {} are listed: that is the most one call returns.",
+                map.urls.len()
+            )
+        });
+    }
+    summary.extend(map.notes.iter().map(|note| format!("Note: {note}")));
+    [
+        format!("# Site map: {}", map.host),
+        summary.join("\n"),
+        format!("## URLs\n{}", bullet_list(&map.urls)),
+    ]
+    .join("\n\n")
+}
+
+fn render_crawl(crawl: &Crawl, view: CrawlView) -> String {
+    let mut summary = Vec::new();
+    if crawl.out_of_time {
+        summary.push(format!(
+            "Stopped after {} s with {} pages found and not read. Call again with the same arguments: pages already read come from the cache.",
+            CRAWL_BUDGET.as_secs(),
+            crawl.not_visited
+        ));
+    } else if crawl.not_visited > 0 {
+        summary.push(format!(
+            "{} more pages were found and not read (maxPages: {}).",
+            crawl.not_visited, view.max_pages
+        ));
+    }
+    if crawl.left_by_robots > 0 {
+        summary.push(format!(
+            "{} pages left alone: robots.txt asks crawlers not to read them.",
+            crawl.left_by_robots
+        ));
+    }
+    summary.extend(crawl.notes.iter().map(|note| format!("Note: {note}")));
+
+    let mut sections = vec![format!(
+        "# Crawl of {}: {} pages read",
+        crawl.host,
+        crawl.pages.len()
+    )];
+    if !summary.is_empty() {
+        sections.push(summary.join("\n"));
+    }
+
+    let headers: Vec<String> = crawl
+        .pages
+        .iter()
+        .map(|page| {
+            let extracted = &page.reading.extracted;
+            let heading = if extracted.title.is_empty() {
+                page.reading.page_url.as_str()
+            } else {
+                &extracted.title
+            };
+            let source = if page.from_cache { " (from cache)" } else { "" };
+            format!(
+                "---\n## {heading}\n**URL:** {}\n**Engine:** {}{source}",
+                page.reading.page_url, page.reading.engine
+            )
+        })
+        .collect();
+    // What one result may carry, less what every page costs before any of its text.
+    let budget = DEFAULT_MAX_CHARS.saturating_sub(
+        headers
+            .iter()
+            .map(|header| header.chars().count())
+            .sum::<usize>(),
+    );
+    let totals: Vec<usize> = crawl
+        .pages
+        .iter()
+        .map(|page| page.reading.extracted.markdown.chars().count())
+        .collect();
+    let wanted: Vec<usize> = totals
+        .iter()
+        .map(|total| (*total).min(view.max_chars_per_page))
+        .collect();
+    let shares = share(budget, &wanted);
+    for (((page, mut section), total), shown) in
+        crawl.pages.iter().zip(headers).zip(totals).zip(shares)
+    {
+        let extracted = &page.reading.extracted;
+        if shown > 0 {
+            let excerpt: String = extracted.markdown.chars().take(shown).collect();
+            section.push_str(&format!("\n\n{excerpt}"));
+        }
+        if shown < total {
+            section.push_str(&format!(
+                "\n\n... {shown} of {total} characters shown: read the whole page with deepcrawl_scrape."
+            ));
+        }
+        if view.include_images && !extracted.images.is_empty() {
+            let listed = &extracted.images[..extracted.images.len().min(LISTED_PAGE_IMAGES)];
+            section.push_str(&format!(
+                "\n\n**Images ({}):**\n{}",
+                extracted.images.len(),
+                bullet_list(listed)
+            ));
+        }
+        sections.push(section);
+    }
+
+    if !crawl.failures.is_empty() {
+        sections.push(format!(
+            "---\n## Not read ({})\n{}",
+            crawl.failures.len(),
+            bullet_list(&crawl.failures)
+        ));
+    }
+    sections.join("\n\n")
+}
+
+/// Splits `budget` between pages that each want some of it: the pages wanting least are
+/// served in full first, and what they leave is shared equally between the others.
+fn share(budget: usize, wanted: &[usize]) -> Vec<usize> {
+    let mut by_appetite: Vec<usize> = (0..wanted.len()).collect();
+    by_appetite.sort_by_key(|index| wanted[*index]);
+    let mut shares = vec![0; wanted.len()];
+    let mut left = budget;
+    for (served, index) in by_appetite.into_iter().enumerate() {
+        let share = wanted[index].min(left / (wanted.len() - served));
+        shares[index] = share;
+        left -= share;
+    }
+    shares
+}
+
 fn bullet_list(addresses: &[String]) -> String {
     addresses
         .iter()
@@ -206,6 +478,7 @@ mod tests {
     use super::*;
     use crate::extract::Extracted;
     use crate::fetch::Engine;
+    use crate::site::CrawledPage;
 
     const WHOLE: Window = Window {
         offset: 0,
@@ -302,12 +575,157 @@ mod tests {
         assert_eq!(info.server_info.name, SERVER_NAME);
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         assert!(info.capabilities.tools.is_some());
-        let tools: Vec<String> = server
+        let mut tools: Vec<String> = server
             .tool_router
             .list_all()
             .into_iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        assert_eq!(tools, ["deepcrawl_scrape"]);
+        tools.sort_unstable();
+        assert_eq!(
+            tools,
+            ["deepcrawl_crawl", "deepcrawl_map", "deepcrawl_scrape"]
+        );
+    }
+
+    #[test]
+    fn a_map_reports_its_counts_and_what_it_left_out() {
+        let map = SiteMap {
+            host: "example.org".to_owned(),
+            urls: vec![
+                "https://example.org/".to_owned(),
+                "https://example.org/a".to_owned(),
+            ],
+            found: 5,
+            from_sitemaps: 4,
+            from_links: 1,
+            sitemap_files: 2,
+            notes: vec!["https://example.org/news.xml: HTTP 404".to_owned()],
+        };
+        assert_eq!(
+            render_map(&map),
+            "# Site map: example.org\n\n**URLs found:** 5\n**From sitemaps:** 4 (2 sitemap files read)\n**From the links of the page:** 1\nOnly the first 2 are listed: raise maxUrls (up to 500) for more.\nNote: https://example.org/news.xml: HTTP 404\n\n## URLs\n- https://example.org/\n- https://example.org/a"
+        );
+    }
+
+    fn crawl_of(pages: Vec<CrawledPage>) -> Crawl {
+        Crawl {
+            host: "example.org".to_owned(),
+            pages,
+            failures: Vec::new(),
+            left_by_robots: 0,
+            not_visited: 0,
+            out_of_time: false,
+            notes: Vec::new(),
+        }
+    }
+
+    const VIEW: CrawlView = CrawlView {
+        max_chars_per_page: 4,
+        include_images: false,
+        max_pages: 20,
+    };
+
+    #[test]
+    fn a_crawl_shows_the_start_of_each_page_and_where_it_came_from() {
+        let crawl = crawl_of(vec![
+            CrawledPage {
+                reading: reading(0),
+                from_cache: false,
+            },
+            CrawledPage {
+                reading: reading(0),
+                from_cache: true,
+            },
+        ]);
+        assert_eq!(
+            render_crawl(&crawl, VIEW),
+            "# Crawl of example.org: 2 pages read\n\n---\n## Guide\n**URL:** https://example.org/guide\n**Engine:** moli\n\nBody\n\n... 4 of 10 characters shown: read the whole page with deepcrawl_scrape.\n\n---\n## Guide\n**URL:** https://example.org/guide\n**Engine:** moli (from cache)\n\nBody\n\n... 4 of 10 characters shown: read the whole page with deepcrawl_scrape."
+        );
+        let with_images = render_crawl(
+            &crawl,
+            CrawlView {
+                include_images: true,
+                max_chars_per_page: 100,
+                ..VIEW
+            },
+        );
+        assert!(
+            with_images.contains("Body text.\n\n**Images (1):**\n- https://example.org/a.png"),
+            "{with_images}"
+        );
+    }
+
+    #[test]
+    fn a_crawl_says_why_it_stopped_and_what_it_could_not_read() {
+        let mut crawl = crawl_of(vec![CrawledPage {
+            reading: reading(0),
+            from_cache: false,
+        }]);
+        crawl.not_visited = 7;
+        crawl.left_by_robots = 2;
+        crawl.failures =
+            vec!["https://example.org/gone could not be read (http: HTTP 404)".to_owned()];
+        let limited = render_crawl(&crawl, VIEW);
+        assert!(
+            limited.contains("7 more pages were found and not read (maxPages: 20).\n2 pages left alone: robots.txt asks crawlers not to read them."),
+            "{limited}"
+        );
+        assert!(
+            limited.ends_with("---\n## Not read (1)\n- https://example.org/gone could not be read (http: HTTP 404)"),
+            "{limited}"
+        );
+
+        crawl.out_of_time = true;
+        let stopped = render_crawl(&crawl, VIEW);
+        assert!(
+            stopped.contains("Stopped after 90 s with 7 pages found and not read. Call again with the same arguments"),
+            "{stopped}"
+        );
+    }
+
+    #[test]
+    fn a_limit_is_shared_so_that_short_pages_are_whole() {
+        assert_eq!(share(100, &[10, 20, 30]), [10, 20, 30]);
+        assert_eq!(share(100, &[90, 10, 90]), [45, 10, 45]);
+        assert_eq!(share(10, &[50, 50, 50]), [3, 3, 4]);
+        assert_eq!(share(0, &[5, 5]), [0, 0]);
+        assert!(share(100, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_pages_of_a_crawl_share_one_text_limit() {
+        let mut long = reading(0);
+        long.extracted.markdown = "x".repeat(DEFAULT_MAX_CHARS);
+        let page = |reading: Reading| CrawledPage {
+            reading,
+            from_cache: false,
+        };
+        let crawl = crawl_of(vec![page(long.clone()), page(long), page(reading(0))]);
+        let report = render_crawl(
+            &crawl,
+            CrawlView {
+                max_chars_per_page: DEFAULT_MAX_CHARS,
+                ..VIEW
+            },
+        );
+        let length = report.chars().count();
+        // Outside the limit: the title, the blank lines between sections, and the two
+        // notes saying a page was cut.
+        assert!(
+            (DEFAULT_MAX_CHARS..DEFAULT_MAX_CHARS + 300).contains(&length),
+            "{length}"
+        );
+        assert_eq!(
+            report
+                .matches(" of 60000 characters shown: read the whole page")
+                .count(),
+            2
+        );
+        assert!(
+            report.ends_with("**Engine:** moli\n\nBody text."),
+            "{}",
+            &report[report.len() - 200..]
+        );
     }
 }

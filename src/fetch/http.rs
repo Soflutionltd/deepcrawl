@@ -91,6 +91,25 @@ impl HttpFetcher {
             engine: Engine::Http,
         })
     }
+
+    /// Fetches a document that is not a page (robots.txt, a sitemap) as the bytes the server sent.
+    pub async fn fetch_raw(&self, url: &Url) -> Result<Vec<u8>, EngineError> {
+        check_url(url, self.policy)?;
+        let page = Page::new_page(url.as_str(), &self.client).await;
+        let bytes = page.get_bytes().unwrap_or_default();
+
+        if let Some(reason) = page.error_status.as_ref().filter(|_| bytes.is_empty()) {
+            return Err(EngineError::Failed(reason.clone()));
+        }
+        // Checked before the status, for the reason given in `fetch`.
+        if bytes.is_empty() {
+            return Err(EngineError::Empty);
+        }
+        if !page.status_code.is_success() {
+            return Err(EngineError::Status(page.status_code.as_u16()));
+        }
+        Ok(bytes.to_vec())
+    }
 }
 
 /// No text at all, or one of the empty documents spider knows servers and anti-bot layers send.
@@ -105,11 +124,112 @@ pub(crate) mod test_server {
 
     pub const PAGE: &str = "<html><head><title>Local page</title></head><body><p>Hello from the test server.</p></body></html>";
 
-    fn response(status: &str, extra_header: &str, body: &str) -> String {
-        format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n{extra_header}\r\n{body}",
+    fn response(status: &str, extra_header: &str, body: &str) -> Vec<u8> {
+        typed_response(
+            status,
+            "text/html; charset=utf-8",
+            extra_header,
+            body.as_bytes(),
+        )
+    }
+
+    fn typed_response(
+        status: &str,
+        content_type: &str,
+        extra_header: &str,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_header}\r\n",
             body.len()
         )
+        .into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    /// A page long enough to be taken as the content by the first engine.
+    fn site_page(title: &str, links: &[&str]) -> Vec<u8> {
+        let anchors: String = links
+            .iter()
+            .map(|link| format!("<li><a href=\"{link}\">Go to {link}</a></li>"))
+            .collect();
+        let paragraph = format!("This is the page called {title}, served by the test server. ");
+        response(
+            "200 OK",
+            "",
+            &format!(
+                "<html><head><title>{title}</title></head><body><h1>{title}</h1><p>{}</p><ul>{anchors}</ul></body></html>",
+                paragraph.repeat(12)
+            ),
+        )
+    }
+
+    fn gzip(text: &str) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(text.as_bytes())
+            .expect("writing to memory succeeds");
+        encoder.finish().expect("the stream closes")
+    }
+
+    /// The small site under `/site/`, with its robots.txt and its sitemaps.
+    fn site_route(origin: &str, path: &str) -> Option<Vec<u8>> {
+        Some(match path {
+            "/robots.txt" => typed_response(
+                "200 OK",
+                "text/plain",
+                "",
+                format!(
+                    "User-agent: *\nDisallow: /site/private/\n\nSitemap: {origin}/maps/index.xml\n"
+                )
+                .as_bytes(),
+            ),
+            "/maps/index.xml" => typed_response(
+                "200 OK",
+                "application/xml",
+                "",
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><sitemap><loc>{origin}/maps/pages.xml.gz</loc></sitemap></sitemapindex>"
+                )
+                .as_bytes(),
+            ),
+            "/maps/pages.xml.gz" => typed_response(
+                "200 OK",
+                "application/gzip",
+                "",
+                &gzip(&format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>{origin}/site/</loc></url><url><loc>{origin}/site/a</loc></url><url><loc>{origin}/site/listed?x=1&amp;y=2</loc></url><url><loc>https://elsewhere.example/page</loc></url></urlset>"
+                )),
+            ),
+            "/site/" => site_page(
+                "Site home",
+                &[
+                    "/site/a",
+                    "/site/b",
+                    "/site/private/secret",
+                    "/site/manual.pdf",
+                    "https://elsewhere.example/",
+                    "#top",
+                ],
+            ),
+            "/site/a" => site_page("Page A", &["/site/c", "/site/"]),
+            "/site/b" => site_page("Page B", &["/site/a#details", "/site/gone"]),
+            "/site/c" => site_page("Page C", &["/site/away"]),
+            // The same server under another host name: for a crawl, another site.
+            "/site/away" => response(
+                "302 Found",
+                &format!(
+                    "Location: {}/site/private/secret\r\n",
+                    origin.replace("127.0.0.1", "localhost")
+                ),
+                "",
+            ),
+            "/site/private/secret" => site_page("Secret", &[]),
+            _ => return None,
+        })
     }
 
     /// Serves a handful of fixed routes on the loopback interface and returns its origin.
@@ -121,8 +241,10 @@ pub(crate) mod test_server {
             "http://{}",
             listener.local_addr().expect("the listener has an address")
         );
+        let served_origin = origin.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
+                let origin = served_origin.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut chunk = [0u8; 1024];
@@ -144,10 +266,12 @@ pub(crate) mod test_server {
                         "/shell" => {
                             response("200 OK", "", "<html><head></head><body></body></html>")
                         }
-                        _ => response("404 Not Found", "", "<html><body>missing</body></html>"),
+                        other => site_route(&origin, other).unwrap_or_else(|| {
+                            response("404 Not Found", "", "<html><body>missing</body></html>")
+                        }),
                     };
                     // The client may hang up first; the test asserts on what it received.
-                    let _sent = stream.write_all(reply.as_bytes()).await;
+                    let _sent = stream.write_all(&reply).await;
                 });
             }
         });

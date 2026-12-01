@@ -1,0 +1,643 @@
+//! Whole-site reading: the map of a site's pages, and the crawl that reads them.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::future::join_all;
+use url::Url;
+
+use crate::cache::Cache;
+use crate::extract::ExtractOptions;
+use crate::fetch::ladder::{Ladder, ReadError, Reading, Start};
+use crate::guard::{check_host, parse_url};
+use crate::robots::Robots;
+use crate::sitemap;
+
+/// Pages of one site read at the same time.
+const CRAWL_CONCURRENCY: usize = 4;
+/// A crawl stops starting new pages after this long, so the call returns before a client gives up on it.
+pub const CRAWL_BUDGET: Duration = Duration::from_secs(90);
+const MAP_BUDGET: Duration = Duration::from_secs(45);
+const MAX_SITEMAP_FILES: usize = 20;
+/// Tried in this order when robots.txt declares no sitemap.
+const USUAL_SITEMAPS: [&str; 3] = ["/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml"];
+/// Links to these are files, not pages.
+const FILE_EXTENSIONS: [&str; 30] = [
+    "pdf", "jpg", "jpeg", "png", "gif", "svg", "webp", "avif", "ico", "bmp", "css", "js", "mjs",
+    "json", "xml", "rss", "zip", "gz", "tar", "dmg", "exe", "mp4", "webm", "mov", "mp3", "wav",
+    "woff", "woff2", "ttf", "otf",
+];
+/// Every page is stored with all it has, so one cache entry serves any later request.
+const PAGE_OPTIONS: ExtractOptions = ExtractOptions {
+    main_content_only: true,
+    include_links: true,
+    include_images: true,
+};
+
+/// The addresses a site has, as far as its sitemaps and the given page tell.
+#[derive(Debug)]
+pub struct SiteMap {
+    pub host: String,
+    /// At most the number asked for.
+    pub urls: Vec<String>,
+    /// How many were found in all.
+    pub found: usize,
+    pub from_sitemaps: usize,
+    pub from_links: usize,
+    pub sitemap_files: usize,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CrawlRequest<'a> {
+    pub url: &'a str,
+    pub max_pages: usize,
+    pub start: Start,
+    /// A page read less than this long ago is taken from the cache; zero reads everything again.
+    pub max_age: Duration,
+}
+
+#[derive(Debug)]
+pub struct CrawledPage {
+    pub reading: Reading,
+    pub from_cache: bool,
+}
+
+#[derive(Debug)]
+pub struct Crawl {
+    pub host: String,
+    pub pages: Vec<CrawledPage>,
+    /// One line per page that could not be read.
+    pub failures: Vec<String>,
+    /// Pages robots.txt asks crawlers not to read.
+    pub left_by_robots: usize,
+    /// Pages found and not read: the page limit or the time budget was reached first.
+    pub not_visited: usize,
+    pub out_of_time: bool,
+    pub notes: Vec<String>,
+}
+
+pub struct Site {
+    ladder: Arc<Ladder>,
+    cache: Option<Cache>,
+}
+
+/// The addresses collected for a map, in the order they were found.
+struct Collected<'a> {
+    site: &'a Url,
+    limit: usize,
+    urls: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl Collected<'_> {
+    /// True when the address belongs to the site and was not known yet.
+    fn add(&mut self, address: &str) -> bool {
+        let Some(page) = page_of_site(address, self.site) else {
+            return false;
+        };
+        let page = String::from(page);
+        if !self.seen.insert(page.clone()) {
+            return false;
+        }
+        if self.urls.len() < self.limit {
+            self.urls.push(page);
+        }
+        true
+    }
+}
+
+struct PageRead {
+    reading: Reading,
+    from_cache: bool,
+    cache_trouble: Option<String>,
+}
+
+impl Site {
+    pub fn new(ladder: Arc<Ladder>, cache: Option<Cache>) -> Self {
+        Self { ladder, cache }
+    }
+
+    pub async fn map(&self, raw_url: &str, max_urls: usize) -> Result<SiteMap, ReadError> {
+        let policy = self.ladder.policy();
+        let start = parse_url(raw_url, policy)?;
+        check_host(&start, policy).await?;
+        let deadline = Instant::now() + MAP_BUDGET;
+        let mut notes = Vec::new();
+        let mut collected = Collected {
+            site: &start,
+            limit: max_urls,
+            urls: Vec::new(),
+            seen: HashSet::new(),
+        };
+
+        let robots = self.robots(&start).await;
+        let declared: Vec<Url> = robots
+            .sitemaps()
+            .iter()
+            .filter_map(|address| Url::parse(address).ok())
+            .collect();
+        let mut usual: VecDeque<Url> = if declared.is_empty() {
+            USUAL_SITEMAPS
+                .iter()
+                .filter_map(|path| start.join(path).ok())
+                .collect()
+        } else {
+            VecDeque::new()
+        };
+        let mut listed: VecDeque<Url> = declared.into();
+        let mut asked = HashSet::new();
+        let mut sitemap_files = 0;
+        let mut from_sitemaps = 0;
+        loop {
+            // A usual name is a guess: the next one is only tried while none has answered.
+            let (sitemap_url, guessed) = match listed.pop_front() {
+                Some(next) => (next, false),
+                None if sitemap_files == 0 => match usual.pop_front() {
+                    Some(next) => (next, true),
+                    None => break,
+                },
+                None => break,
+            };
+            if !asked.insert(sitemap_url.to_string()) {
+                continue;
+            }
+            if asked.len() > MAX_SITEMAP_FILES {
+                notes.push(format!(
+                    "only the first {MAX_SITEMAP_FILES} sitemap files were read"
+                ));
+                break;
+            }
+            if Instant::now() >= deadline {
+                notes.push(format!(
+                    "sitemaps were still being read after {} s: the list is partial",
+                    MAP_BUDGET.as_secs()
+                ));
+                break;
+            }
+            match self.read_sitemap(&sitemap_url).await {
+                Ok(file) => {
+                    sitemap_files += 1;
+                    for page in &file.pages {
+                        if collected.add(page) {
+                            from_sitemaps += 1;
+                        }
+                    }
+                    // Read before the sitemaps still waiting: with a limited number of
+                    // files, going down one index reaches pages, going across reaches none.
+                    for child in file.sitemaps.iter().rev() {
+                        if let Ok(child) = Url::parse(child) {
+                            listed.push_front(child);
+                        }
+                    }
+                }
+                Err(_) if guessed => {}
+                Err(reason) => notes.push(format!("{sitemap_url}: {reason}")),
+            }
+        }
+
+        let mut from_links = 0;
+        match self
+            .ladder
+            .read(start.as_str(), PAGE_OPTIONS, Start::Request)
+            .await
+        {
+            Ok(reading) => {
+                for link in &reading.extracted.links {
+                    if collected.add(link) {
+                        from_links += 1;
+                    }
+                }
+            }
+            Err(ReadError::Guard(refusal)) => return Err(refusal.into()),
+            Err(error) if collected.seen.is_empty() => return Err(error),
+            Err(error) => notes.push(format!("the links of the page were not read: {error}")),
+        }
+
+        Ok(SiteMap {
+            host: host_of(&start),
+            found: collected.seen.len(),
+            urls: collected.urls,
+            from_sitemaps,
+            from_links,
+            sitemap_files,
+            notes,
+        })
+    }
+
+    pub async fn crawl(&self, request: CrawlRequest<'_>) -> Result<Crawl, ReadError> {
+        let policy = self.ladder.policy();
+        let start = parse_url(request.url, policy)?;
+        check_host(&start, policy).await?;
+        let deadline = Instant::now() + CRAWL_BUDGET;
+
+        let mut notes = Vec::new();
+        match &self.cache {
+            Some(cache) => notes.extend(cache.sweep().await.err().map(|error| error.to_string())),
+            None => notes.push(
+                "no cache directory on this system: every page is read again on each call"
+                    .to_owned(),
+            ),
+        }
+        let robots = self.robots(&start).await;
+
+        let mut queue = VecDeque::from([without_fragment(start.clone())]);
+        // Every address ever queued, so that none is queued twice.
+        let mut known: HashSet<String> = queue.iter().map(Url::to_string).collect();
+        // Where the pages read actually were, once redirects were followed.
+        let mut landed = HashSet::new();
+        let mut pages = Vec::new();
+        let mut failures = Vec::new();
+        let mut left_by_robots = 0;
+        let mut attempted = 0;
+        let mut out_of_time = false;
+        let mut cache_trouble = None;
+
+        while attempted < request.max_pages && !queue.is_empty() {
+            if Instant::now() >= deadline {
+                out_of_time = true;
+                break;
+            }
+            let room = CRAWL_CONCURRENCY.min(request.max_pages - attempted);
+            let batch: Vec<Url> = queue.drain(..room.min(queue.len())).collect();
+            let first_batch = attempted == 0;
+            attempted += batch.len();
+            let outcomes = join_all(
+                batch
+                    .iter()
+                    .map(|page| self.read_page(page, request.start, request.max_age)),
+            )
+            .await;
+
+            for (page, outcome) in batch.iter().zip(outcomes) {
+                let read = match outcome {
+                    Ok(read) => read,
+                    // The page asked for is the whole request: its failure is the answer.
+                    Err(error) if first_batch => return Err(error),
+                    Err(error @ ReadError::Unreadable { .. }) => {
+                        failures.push(error.to_string());
+                        continue;
+                    }
+                    Err(error) => {
+                        failures.push(format!("{page}: {error}"));
+                        continue;
+                    }
+                };
+                if cache_trouble.is_none() {
+                    cache_trouble = read.cache_trouble;
+                }
+                // The page asked for is kept wherever it lands; a link that leaves the site is not.
+                if !first_batch && page_of_site(read.reading.page_url.as_str(), &start).is_none() {
+                    failures.push(format!(
+                        "{page}: redirects to another site ({})",
+                        read.reading.page_url
+                    ));
+                    continue;
+                }
+                let arrived_at = without_fragment(read.reading.page_url.clone()).to_string();
+                known.insert(arrived_at.clone());
+                if !landed.insert(arrived_at) {
+                    // A redirect led to a page already read under another address.
+                    continue;
+                }
+                for link in &read.reading.extracted.links {
+                    let Some(target) = page_of_site(link, &start).filter(is_a_page) else {
+                        continue;
+                    };
+                    if !known.insert(target.to_string()) {
+                        continue;
+                    }
+                    if robots.allows(&target) {
+                        queue.push_back(target);
+                    } else {
+                        left_by_robots += 1;
+                    }
+                }
+                pages.push(CrawledPage {
+                    reading: read.reading,
+                    from_cache: read.from_cache,
+                });
+            }
+        }
+
+        notes.extend(cache_trouble);
+        Ok(Crawl {
+            host: host_of(&start),
+            pages,
+            failures,
+            left_by_robots,
+            not_visited: queue.len(),
+            out_of_time,
+            notes,
+        })
+    }
+
+    async fn read_page(
+        &self,
+        page: &Url,
+        start: Start,
+        max_age: Duration,
+    ) -> Result<PageRead, ReadError> {
+        if let Some(cache) = &self.cache
+            && !max_age.is_zero()
+            && let Some(reading) = cache.load(page, start, max_age).await
+        {
+            return Ok(PageRead {
+                reading,
+                from_cache: true,
+                cache_trouble: None,
+            });
+        }
+        let reading = self.ladder.read(page.as_str(), PAGE_OPTIONS, start).await?;
+        let cache_trouble = match &self.cache {
+            Some(cache) => cache
+                .store(page, start, &reading)
+                .await
+                .err()
+                .map(|error| error.to_string()),
+            None => None,
+        };
+        Ok(PageRead {
+            reading,
+            from_cache: false,
+            cache_trouble,
+        })
+    }
+
+    /// The site's robots.txt; a site that has none, or whose file cannot be fetched, sets no rule.
+    async fn robots(&self, site: &Url) -> Robots {
+        let Ok(address) = site.join("/robots.txt") else {
+            return Robots::allow_all();
+        };
+        match self.ladder.http().fetch_raw(&address).await {
+            Ok(bytes) => Robots::parse(&bytes),
+            Err(_) => Robots::allow_all(),
+        }
+    }
+
+    async fn read_sitemap(&self, address: &Url) -> Result<sitemap::Sitemap, String> {
+        let bytes = self
+            .ladder
+            .http()
+            .fetch_raw(address)
+            .await
+            .map_err(|error| error.to_string())?;
+        sitemap::parse(&bytes).map_err(|error| error.to_string())
+    }
+}
+
+fn host_of(url: &Url) -> String {
+    url.host_str().unwrap_or_default().to_owned()
+}
+
+/// The host a visitor thinks of: `www.example.org` and `example.org` are one site.
+fn site_name(url: &Url) -> Option<&str> {
+    let host = url.host_str()?;
+    Some(host.strip_prefix("www.").unwrap_or(host))
+}
+
+fn without_fragment(mut url: Url) -> Url {
+    url.set_fragment(None);
+    url
+}
+
+/// The address as a page of `site`: http or https, same site, no fragment. `None` for anything else.
+fn page_of_site(address: &str, site: &Url) -> Option<Url> {
+    let page = Url::parse(address.trim()).ok()?;
+    let belongs =
+        matches!(page.scheme(), "http" | "https") && site_name(&page)? == site_name(site)?;
+    belongs.then(|| without_fragment(page))
+}
+
+/// False for an address whose path ends like a file to download or an asset.
+fn is_a_page(url: &Url) -> bool {
+    let last_segment = url.path().rsplit('/').next().unwrap_or_default();
+    match last_segment.rsplit_once('.') {
+        Some((_, extension)) => !FILE_EXTENSIONS
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known)),
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fetch::http::test_server;
+    use crate::guard::AddressPolicy;
+
+    fn site() -> Url {
+        Url::parse("https://www.example.org/guides/").expect("test address parses")
+    }
+
+    fn scratch_cache(name: &str) -> (Cache, std::path::PathBuf) {
+        let directory =
+            std::env::temp_dir().join(format!("deepcrawl-site-test-{}-{name}", std::process::id()));
+        // Left over from an earlier run that was interrupted; absent otherwise.
+        let _cleared = std::fs::remove_dir_all(&directory);
+        (Cache::at(directory.clone()), directory)
+    }
+
+    fn loopback_site(cache: Option<Cache>) -> Site {
+        let ladder =
+            Ladder::request_only(AddressPolicy::PublicAndLoopback).expect("the ladder builds");
+        Site::new(Arc::new(ladder), cache)
+    }
+
+    fn request(url: &str, max_pages: usize) -> CrawlRequest<'_> {
+        CrawlRequest {
+            url,
+            max_pages,
+            start: Start::Request,
+            max_age: Duration::from_secs(600),
+        }
+    }
+
+    fn paths(crawl: &Crawl) -> Vec<&str> {
+        let mut paths: Vec<&str> = crawl
+            .pages
+            .iter()
+            .map(|page| page.reading.page_url.path())
+            .collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    #[test]
+    fn only_pages_of_the_same_site_are_kept() {
+        let kept = |address: &str| page_of_site(address, &site()).map(String::from);
+        assert_eq!(
+            kept("https://example.org/a#part"),
+            Some("https://example.org/a".to_owned())
+        );
+        assert_eq!(
+            kept("http://www.example.org/a?x=1"),
+            Some("http://www.example.org/a?x=1".to_owned())
+        );
+        assert_eq!(kept("https://blog.example.org/a"), None);
+        assert_eq!(kept("https://example.com/a"), None);
+        assert_eq!(kept("mailto:hello@example.org"), None);
+        assert_eq!(kept("not an address"), None);
+    }
+
+    #[test]
+    fn files_are_not_pages() {
+        let page = |path: &str| {
+            is_a_page(&Url::parse(&format!("https://example.org{path}")).expect("it parses"))
+        };
+        assert!(page("/"));
+        assert!(page("/guides/tides"));
+        assert!(page("/guides/tides.html"));
+        assert!(page("/v1.2/notes"));
+        assert!(!page("/manual.PDF"));
+        assert!(!page("/assets/app.js?v=3"));
+    }
+
+    #[tokio::test]
+    async fn a_crawl_follows_the_links_of_the_site_and_obeys_robots() {
+        let origin = test_server::spawn().await;
+        let start = format!("{origin}/site/");
+        let crawl = loopback_site(None)
+            .crawl(request(&start, 20))
+            .await
+            .expect("the site is crawled");
+
+        assert_eq!(paths(&crawl), ["/site/", "/site/a", "/site/b", "/site/c"]);
+        assert_eq!(crawl.left_by_robots, 1, "the private page is left alone");
+        assert_eq!(crawl.failures.len(), 2, "{:?}", crawl.failures);
+        assert!(
+            crawl.failures[0].contains("/site/gone"),
+            "{:?}",
+            crawl.failures
+        );
+        assert!(
+            crawl.failures[0].contains("HTTP 404"),
+            "{:?}",
+            crawl.failures
+        );
+        assert!(
+            crawl.failures[1].contains("/site/away: redirects to another site (http://localhost:"),
+            "{:?}",
+            crawl.failures
+        );
+        assert_eq!(crawl.not_visited, 0);
+        assert!(!crawl.out_of_time);
+        assert!(crawl.pages.iter().all(|page| !page.from_cache));
+    }
+
+    #[tokio::test]
+    async fn a_crawl_stops_at_the_page_limit_and_says_what_is_left() {
+        let origin = test_server::spawn().await;
+        let start = format!("{origin}/site/");
+        let crawl = loopback_site(None)
+            .crawl(request(&start, 2))
+            .await
+            .expect("the site is crawled");
+        assert_eq!(paths(&crawl), ["/site/", "/site/a"]);
+        assert_eq!(
+            crawl.not_visited, 2,
+            "pages B and C were found and not read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_crawl_reads_from_the_cache() {
+        let origin = test_server::spawn().await;
+        let start = format!("{origin}/site/");
+        let (cache, directory) = scratch_cache("second-crawl");
+        let site = loopback_site(Some(cache));
+
+        let first = site
+            .crawl(request(&start, 20))
+            .await
+            .expect("the site is crawled");
+        assert!(first.pages.iter().all(|page| !page.from_cache));
+        assert!(first.notes.is_empty(), "{:?}", first.notes);
+
+        let second = site
+            .crawl(request(&start, 20))
+            .await
+            .expect("the site is crawled again");
+        assert_eq!(paths(&second), paths(&first));
+        assert!(second.pages.iter().all(|page| page.from_cache));
+
+        let fresh = site
+            .crawl(CrawlRequest {
+                max_age: Duration::ZERO,
+                ..request(&start, 20)
+            })
+            .await
+            .expect("the site is crawled afresh");
+        assert!(fresh.pages.iter().all(|page| !page.from_cache));
+        std::fs::remove_dir_all(directory).expect("the scratch directory is removed");
+    }
+
+    #[tokio::test]
+    async fn a_crawl_whose_first_page_fails_is_an_error() {
+        let origin = test_server::spawn().await;
+        let start = format!("{origin}/site/gone");
+        let error = loopback_site(None)
+            .crawl(request(&start, 20))
+            .await
+            .expect_err("the page does not exist");
+        assert!(error.to_string().contains("HTTP 404"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_map_lists_the_sitemaps_and_the_links_of_the_page() {
+        let origin = test_server::spawn().await;
+        let start = format!("{origin}/site/");
+        let map = loopback_site(None)
+            .map(&start, 200)
+            .await
+            .expect("the site is mapped");
+
+        assert_eq!(map.sitemap_files, 2, "the index and the compressed file");
+        assert_eq!(map.from_sitemaps, 3, "the page of another site is dropped");
+        assert_eq!(
+            map.from_links, 3,
+            "/site/a is already known from the sitemap"
+        );
+        assert_eq!(map.found, 6);
+        assert_eq!(
+            map.urls,
+            [
+                format!("{origin}/site/"),
+                format!("{origin}/site/a"),
+                format!("{origin}/site/listed?x=1&y=2"),
+                format!("{origin}/site/b"),
+                format!("{origin}/site/private/secret"),
+                format!("{origin}/site/manual.pdf"),
+            ]
+        );
+        assert!(map.notes.is_empty(), "{:?}", map.notes);
+    }
+
+    #[tokio::test]
+    async fn a_map_lists_no_more_than_asked_and_counts_the_rest() {
+        let origin = test_server::spawn().await;
+        let start = format!("{origin}/site/");
+        let map = loopback_site(None)
+            .map(&start, 2)
+            .await
+            .expect("the site is mapped");
+        assert_eq!(map.urls.len(), 2);
+        assert_eq!(map.found, 6);
+    }
+
+    #[tokio::test]
+    async fn local_addresses_are_refused_by_both_tools() {
+        let site = Site::new(Arc::new(Ladder::new().expect("the ladder builds")), None);
+        for refused in ["http://127.0.0.1:5173/", "http://localhost:5173/"] {
+            assert!(matches!(
+                site.map(refused, 10).await,
+                Err(ReadError::Guard(_))
+            ));
+            assert!(matches!(
+                site.crawl(request(refused, 5)).await,
+                Err(ReadError::Guard(_))
+            ));
+        }
+    }
+}
