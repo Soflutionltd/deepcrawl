@@ -496,7 +496,8 @@ async function clonePage(url: string, outputDir: string, op: Operation, options:
 // ─── CRAWL: Full site → markdown pages ───────────────────────────────
 
 interface CrawlResult {
-  pages: Array<{ url: string; title: string; markdown: string }>;
+  /** `images` is set when the crawl was asked for image URLs. */
+  pages: Array<{ url: string; title: string; markdown: string; images?: string[] }>;
   totalPages: number;
   errors: string[];
   /** Why the crawl ended before its queue was empty, when it did. */
@@ -525,7 +526,7 @@ async function crawlSite(url: string, op: Operation, options: { maxPages?: numbe
         visited.add(pageUrl);
         try {
           const result = await scrapePage(pageUrl, op, { includeLinks: true, includeImages: options.includeImages ?? false, mainContentOnly: true, jsRender: options.jsRender ?? false, stayOnOrigin: sameOriginOnly ? origin : undefined });
-          pages.push({ url: result.url, title: result.title, markdown: result.markdown });
+          pages.push({ url: result.url, title: result.title, markdown: result.markdown, images: options.includeImages ? result.images : undefined });
           origin ??= new URL(result.url).origin;
           reached.add(result.url);
           
@@ -782,6 +783,7 @@ server.tool(
       for (const page of result.pages) {
         lines.push(`---`, `## ${page.title || page.url}`, `**URL:** ${page.url}`, "", page.markdown.slice(0, 2000), "");
         if (page.markdown.length > 2000) lines.push(`... (${page.markdown.length} characters in total, cut at 2,000)`);
+        if (page.images && page.images.length > 0) lines.push("**Images:**", ...page.images.map(img => `- ${img}`), "");
       }
       if (result.errors.length > 0) {
         lines.push("", "## Errors", ...result.errors.map(e => `- ${e}`));
