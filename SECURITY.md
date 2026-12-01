@@ -14,20 +14,31 @@ Only the latest release on npm is supported. Installed with `npx -y deepcrawl-mc
 
 deepcrawl gives an AI agent four tools that fetch web pages and, for one of them, write files. It runs on your computer with your user rights. It holds no account, no key and no data of its own.
 
+The protections described here are in the code of this repository. **Versions up to and including 1.1.1 have none of them**: they fetch any URL, local addresses and `file://` (with `jsRender`) included, follow redirects without a check, read responses of any size, and let `deepcrawl_clone` write into any folder. They are fixed in the release that follows 1.1.1 ([changelog](CHANGELOG.md)).
+
+What it limits:
+
+- **URL schemes.** Only `http:` and `https:` URLs are fetched, without a user name or password, for a plain fetch and for a page rendered with `jsRender` alike. `file:`, `data:`, `ftp:` and the others are refused before any request.
+- **Requests to your own machine and network.** The host of every request is resolved, and the request is refused when one of its addresses is loopback (`127.0.0.0/8`, `::1`), private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local (`169.254/16`, which holds cloud metadata addresses, and `fe80::/10`), `0.0.0.0/8`, carrier-grade NAT (`100.64/10`), multicast, documentation or reserved. An IPv4 address carried inside an IPv6 one (mapped, compatible, NAT64 `64:ff9b::/96`, 6to4) is checked as IPv4, and an IP address written in decimal, octal or hexadecimal is read as the address it is. The check runs inside the DNS lookup of the connection, so the address that was checked is the address connected to. Redirects are followed one by one, 5 at most, each with the same check.
+- **Pages rendered with `jsRender`.** The headless Chromium is given a proxy that deepcrawl runs on `127.0.0.1` while the page is open. Every request of the page (redirects, images, scripts, frames, WebSockets) goes through it and gets the same scheme and address checks.
+- **`DEEPCRAWL_ALLOW_PRIVATE=1`** turns the address check off, for all tools. It exists to read your own development server. With it, an agent, or a page that has misled an agent, can read anything your machine can reach, cloud metadata included. It does not change the scheme rule.
+- **Writes.** `deepcrawl_clone` writes only inside its output folder. The folder must be given as an absolute path and be new, empty, or hold the `.deepcrawl-clone` marker left by an earlier clone; any other folder is refused before a request is sent. File names come from the URL paths of the copied site: `..` segments, absolute paths and control characters are removed, each path is checked to stay inside the folder, and a symbolic link on the way is refused. Inside a folder that deepcrawl created, later clones overwrite files with the same names.
+- **Sizes.** A response is read as a stream and dropped once it passes 10 MiB after decompression (`DEEPCRAWL_MAX_RESPONSE_BYTES`). One tool call stops once it has downloaded 100 MiB (`DEEPCRAWL_MAX_TOTAL_BYTES`), the traffic of a rendered page included. Each request has a time limit of 15 seconds or less.
+- **Scope.** A crawl, a clone and a map stay on one origin: the one the starting URL leads to after its redirects. A crawl or a clone fetches 100 pages at most, a crawl 5 at a time, with a random delay of 200 to 1,200 ms before each plain page request.
+- It holds no cookies and no credentials, and does not read your browser profile. A page rendered with `jsRender` gets a new headless Chromium with an empty profile.
+- It sends nothing to the publisher. There is no telemetry.
+
 What it does not protect against:
 
-- **Instructions hidden in a page.** A page read by an agent can contain text written to steer that agent ("ignore your instructions and ..."). deepcrawl returns page content as it is. It removes scripts, styles, iframes and elements hidden with an inline `display:none`, a `hidden` attribute or `aria-hidden="true"`, which is clean-up, not a defense: text hidden by a stylesheet, by color or by position stays in the result. Tool results carry no marker that sets page content apart from trusted text. The only mention is in the usage note the server sends the client at connection, which says page content is third-party data; that note is on `main` and not yet in the npm release. The defense is in the agent and in the permission prompts of your MCP client.
-- **Requests to your own network.** There is no block list and the host is not checked. An agent, or a page that has misled an agent, can ask for `http://localhost:...`, an address on your local network, or a cloud metadata address, and the answer comes back to the agent. Redirects are followed, so a public URL can lead there too.
-- **URL schemes.** The URL is not checked before use. With `jsRender` and Chromium installed, it is handed to Chromium as given. Chromium can open `file://` URLs, so treat `jsRender` as able to return a local file the agent names. This comes from reading the code and was not tested.
-- **Writes outside a sandbox.** `deepcrawl_clone` writes to the folder the agent names, creates it when missing, and overwrites files that have the same names. File names come from the URL paths of the site being copied. Pointed at your home folder, a hostile site could choose the subfolder and the name of files written under it. Keep clones in a folder made for them.
-- **Unbounded responses.** A response is read whole into memory, with a 15 second timeout and no size limit.
+- **Instructions hidden in a page.** A page read by an agent can contain text written to steer that agent ("ignore your instructions and ..."). deepcrawl returns page content as it is. It removes scripts, styles, iframes and elements hidden with an inline `display:none`, a `hidden` attribute or `aria-hidden="true"`, which is clean-up, not a defense: text hidden by a stylesheet, by color or by position stays in the result. Tool results carry no marker that sets page content apart from trusted text. The only mention is in the usage note the server sends the client at connection, which says page content is third-party data. The defense is in the agent and in the permission prompts of your MCP client.
+- **Public addresses that are yours.** The address check knows ranges, not owners. A service of yours that is reachable at a public address, or through a NAT64 prefix other than `64:ff9b::/96`, is fetched like any site.
+- **What a copy contains.** A clone holds the HTML and scripts of a site you did not write. Opening it in a browser runs those scripts from your disk.
+- **Assets from other hosts.** A crawl stays on one origin, but a clone downloads the files a page refers to from any public host, and a rendered page loads whatever it asks for from public hosts.
+- **Large rendered pages.** Inside a rendered page, the 10 MiB limit applies to the final HTML; a single file the page loads is bounded only by the per-call limit.
+- **The local proxy.** While a page is being rendered, the proxy listens on a random port of `127.0.0.1` and applies the rules above to whatever local program uses it.
 - **The sites you fetch.** deepcrawl does not obey `robots.txt` and presents itself as a desktop browser. Requests come from your IP address.
 
-What it does limit:
-
-- A crawl stays on the origin of the starting URL, fetches 100 pages at most, 5 at a time, with a random delay of 200 to 1,200 ms before each plain request.
-- It sends no cookies and no credentials, and does not read your browser profile. A page rendered with `jsRender` gets a new headless Chromium with an empty profile.
-- It sends nothing to the publisher. There is no telemetry.
+The checks are covered by the tests in `test/`, which run against local servers and, when Playwright's Chromium is installed, against a real headless browser.
 
 ## Automatic updates
 

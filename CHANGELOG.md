@@ -4,9 +4,33 @@ What changed for the people who use deepcrawl, most recent first. Dates are the 
 
 ## Unreleased
 
-On `main`, not yet on npm.
+In the repository, not yet on npm.
 
-- The server sends the MCP client a short usage note at connection: which tool to use first, the limits it applies, and that a clone writes to disk (2026-11-26).
+**Security fixes. They concern every published version, up to and including 1.1.1.**
+
+- **Requests to the local network (SSRF).** Earlier versions fetched any URL an agent gave them, followed redirects without a check, and with `jsRender` handed the URL to Chromium as it was, `file://` included. An agent, or a page that had misled one, could read `localhost`, hosts of the private network or a cloud metadata address. Now only `http` and `https` URLs are fetched, and a request is refused when the host resolves to a loopback, private, link-local, carrier-grade NAT or reserved address, at the first URL and at each of 5 redirects at most. A rendered page sends all its traffic through a local proxy that applies the same rules. `DEEPCRAWL_ALLOW_PRIVATE=1` allows local addresses again, for example to read your own development server.
+- **Writes of `deepcrawl_clone`.** Earlier versions wrote into any folder named by the agent, created it, followed symbolic links, and overwrote what was there. The output folder must now be an absolute path to a new or empty folder, or to one created by an earlier clone (it holds a `.deepcrawl-clone` marker file). Each file is checked to be inside that folder, and a symbolic link on the way is refused. **This changes behavior:** a clone into a folder that already holds other files is refused, and so is a relative `outputDir`.
+- **Response size.** Earlier versions read any response whole into memory. A response is now dropped past 10 MiB after decompression (`DEEPCRAWL_MAX_RESPONSE_BYTES`), and a tool call stops after 100 MiB of downloads (`DEEPCRAWL_MAX_TOTAL_BYTES`).
+- **Page cap of a clone.** With `depth` 1 or more, the 100-page cap was checked when links were queued, not when pages were fetched: a page with 300 links led to 301 page requests. The cap now holds at fetch time, and the result says how many queued pages were left out.
+- **Origin scope.** `deepcrawl_map` fetched sitemaps named in `robots.txt` on any host and listed sitemap URLs of any host. Crawl, clone and map now stay on the origin the starting URL leads to after its redirects, and a later redirect that leaves it is refused.
+
+Fixes:
+
+- A crawl whose starting URL redirects to another host (from `example.com` to `www.example.com`) returned one page. It now continues on the host it was redirected to.
+- `deepcrawl_clone` counted pages and assets that failed as cloned. It counts what was saved and lists failures apart, with the reason.
+- `deepcrawl_clone` saves the files that stylesheets and inline styles refer to with `url(...)` (fonts, background images). The code for stylesheets existed and was never called.
+- `deepcrawl_clone` saves a page reached through a redirect under the path of its final address.
+- `deepcrawl_crawl`: `includeImages` had no effect. It now lists the image URLs of each page.
+- `deepcrawl_scrape` returns the metadata it extracts (Open Graph tags, author, keywords, robots, viewport). They were computed and dropped.
+- `deepcrawl_map` says when the page it was given could not be read.
+- A page that answers with an HTTP error is reported with its status (`HTTP 404 from <url>`) instead of `Failed to fetch <url>`.
+- The start-up log said "JS rendering: ON" when the Playwright library was installed without its Chromium. It says ON only when Chromium is there, and otherwise how to install it.
+- The Chrome-on-macOS client-hint headers (`Sec-Ch-Ua`) were sent with every user agent, Firefox, Safari and Windows included. They now match the user agent, and are left out for Firefox and Safari.
+
+Changes:
+
+- Tool descriptions, result labels and error messages are in English (`Error: ...` instead of `Erreur: ...`), and describe what each tool does without comparison to other products.
+- The server sends the MCP client a short usage note at connection: which tool to use first, the limits the code enforces, and that a clone writes to disk (2026-11-26, revised with the fixes above).
 - Documentation: the README states what the tool installs, fetches and writes, how to uninstall it and what it cannot do; `SECURITY.md` and this changelog are new. The comparison table with Firecrawl was replaced by sourced facts.
 
 ## 1.1.1

@@ -36,14 +36,15 @@ It is not related to the `deepcrawl` package on npm, which is a different projec
 - **What gets installed.** The npm package (about 106 kB unpacked for 1.1.1, per the npm registry) and its dependencies: `@modelcontextprotocol/sdk`, `cheerio`, `turndown`, and the optional `playwright` library. No browser is downloaded unless you ask for one ([JavaScript rendering](#javascript-rendering)).
 - **What runs.** Two Node.js processes while your MCP client is open: a supervisor (`bin/supervise.cjs`) and the server behind it. Nothing runs when the client is closed.
 - **It updates itself.** The supervisor installs new npm releases in the background and switches to them without asking. The new code runs with your user rights. `SOFLUTION_AUTO_UPDATE=0` turns this off ([Automatic updates](#automatic-updates)).
-- **What an agent can do with it.** Fetch any URL you could reach from your machine, and write files to any folder you can write to.
-  - There is no block list. `localhost`, addresses on your home or office network, and cloud metadata addresses are fetched like any other URL, and redirects are followed. The content comes back to the agent.
-  - `deepcrawl_clone` writes into the folder the agent names (default `~/deepcrawl-clones/<domain>`). Files that already exist with the same names are overwritten without a prompt.
+- **What an agent can do with it.** Fetch public `http` and `https` URLs, and write a copy of a page into a folder made for it. The protections below are in the code of this repository and are **not in version 1.1.1 on npm**, which has none of them ([changelog](CHANGELOG.md)).
+  - Requests to your own machine and network are refused by default: `localhost`, private and link-local addresses, cloud metadata addresses (`169.254.169.254`), at the first URL and at every redirect. `DEEPCRAWL_ALLOW_PRIVATE=1` opens them, for example to read your own development server ([Settings](#settings)).
+  - `deepcrawl_clone` writes only inside its output folder (default `~/deepcrawl-clones/<host>`), and only when that folder is new, empty, or was created by an earlier clone. Inside such a folder, files with the same names are overwritten without a prompt.
+  - A response over 10 MiB is dropped, and one tool call stops after 100 MiB of downloads (both adjustable).
   - Your MCP client's permission prompt, if it has one, is the only confirmation step.
 - **It presents itself as a web browser.** Each request carries one of seven desktop browser user-agent strings, picked at random, plus browser-like headers. It does not identify itself as a bot.
 - **It does not read `robots.txt` rules.** `deepcrawl_map` reads `robots.txt` only to find `Sitemap:` lines. `Disallow`, `Crawl-delay` and `noindex` are not looked at.
 - **Responsible use is on you.** Pages you fetch stay under their owners' copyright and terms of use, and may contain personal data. A local copy of a site is a copy of someone else's work. Requests come from your IP address, so a site that objects will block or contact you, not the publisher of this tool.
-- **One maintainer, and no audit by an outside party.** The source is about 1,250 lines in `src/` and `bin/` and can be read in one sitting ([Security](SECURITY.md)).
+- **One maintainer, and no audit by an outside party.** The source is about 1,900 lines in `src/` and `bin/` and can be read in one sitting ([Security](SECURITY.md)).
 
 ## Install
 
@@ -112,15 +113,16 @@ By default deepcrawl fetches the HTML the server sends and does not run JavaScri
 
   This is a separate, large download kept in Playwright's own cache folder ([Uninstall](#uninstall)). It is Playwright's Chromium build, not your everyday browser.
 - Each rendered page gets a new headless browser with an empty profile: no cookies, no saved logins, no extensions. The browser is closed after the page.
+- The browser's traffic goes through a small proxy that deepcrawl opens on `127.0.0.1` for the time of the page. The proxy applies the same rules as a plain fetch to everything the page loads (redirects, images, scripts, WebSockets): `http` and `https` only, no local or private address unless `DEEPCRAWL_ALLOW_PRIVATE=1`. What the browser downloads counts against the per-call size limit.
 - If Chromium is missing, does not match the installed Playwright version, or the page does not settle within 15 seconds, deepcrawl falls back to a plain fetch without an error message.
 
 ## Tools
 
-Version 1.1.1 writes its tool descriptions, result labels and error messages in French (`Erreur: ...`). Page content is returned in its original language.
+Tool descriptions, result labels and error messages are in English (`Error: ...`); version 1.1.1 on npm still writes them in French (`Erreur: ...`). Page content is returned in its original language.
 
 ### `deepcrawl_scrape`
 
-Fetches one page and returns its title, meta description, final URL and content as markdown, followed by the image URLs and the first 50 links found.
+Fetches one page and returns its title, meta description, final URL and content as markdown, followed by its metadata (Open Graph tags, author, keywords, robots, viewport), the image URLs and the first 50 links found.
 
 With `mainContentOnly` (the default), the content is the first `<main>`, `<article>`, `[role="main"]` or common content container on the page (`.content`, `.post-content`, `.entry-content`, `#content`, `#main`); when none is found, the whole page is converted. Scripts, styles, iframes, SVG, hidden elements and 1-pixel images are removed in both cases.
 
@@ -138,7 +140,7 @@ With `mainContentOnly` (the default), the content is the first `<main>`, `<artic
 
 ### `deepcrawl_crawl`
 
-Starts from one URL and follows links that stay on the same origin (same scheme, host and port). Returns each page's title, URL and markdown. **Each page's markdown is cut to its first 2,000 characters in the result**; use `deepcrawl_scrape` to read a page in full.
+Starts from one URL and follows links that stay on the same origin (same scheme, host and port). The origin is the one the starting URL leads to after its redirects, so starting from `example.com` works when the site lives on `www.example.com`; a later redirect that leaves that origin is refused and listed as an error. Returns each page's title, URL and markdown. **Each page's markdown is cut to its first 2,000 characters in the result**; use `deepcrawl_scrape` to read a page in full.
 
 It fetches up to 5 pages at a time and stops at `maxPages`. Links to common non-HTML files (`.pdf`, images, `.css`, `.js`, `.zip`, audio, video) are skipped. Pages that fail are listed at the end.
 
@@ -150,12 +152,12 @@ It fetches up to 5 pages at a time and stops at `maxPages`. Links to common non-
 |-----------|---------|-------------|
 | `url` | required | Starting URL |
 | `maxPages` | `20` | Maximum pages to fetch (capped at 100) |
-| `includeImages` | `false` | Accepted, but image URLs are not part of the crawl result in 1.1.1 |
+| `includeImages` | `false` | List the image URLs of each page |
 | `jsRender` | `false` | Render with Playwright's Chromium when it is installed |
 
 ### `deepcrawl_map`
 
-Lists URLs of a site without converting its pages. It looks at `/sitemap.xml`, `/sitemap_index.xml` and `/sitemap-index.xml` (it stops at the first one that yields URLs), at the sitemaps named in `robots.txt`, and at the same-origin links on the page you give it.
+Lists URLs of a site without converting its pages. It looks at `/sitemap.xml`, `/sitemap_index.xml` and `/sitemap-index.xml` (it stops at the first one that yields URLs), at the sitemaps named in `robots.txt`, and at the same-origin links on the page you give it. The origin is the one that page leads to after its redirects; sitemaps on another host are not fetched, and URLs of another origin are left out of the list.
 
 ```
 "Map the pages of https://example.com"
@@ -168,7 +170,11 @@ Lists URLs of a site without converting its pages. It looks at `/sitemap.xml`, `
 
 ### `deepcrawl_clone`
 
-Saves a page to a local folder: its HTML, and the stylesheets, scripts, images, icons, preloaded files and social preview image the HTML refers to. The references to downloaded files are rewritten to local paths. With `depth` 1 or more, it also follows same-origin links and saves those pages.
+Saves a page to a local folder: its HTML, the stylesheets, scripts, images, icons, preloaded files and social preview image the HTML refers to, and the files those stylesheets and the page's inline styles refer to with `url(...)` (fonts, background images). The references to downloaded files are rewritten to local paths in the HTML. With `depth` 1 or more, it also follows same-origin links and saves those pages, 100 pages at most.
+
+The output folder must be an absolute path to a folder that does not exist yet, is empty, or holds the `.deepcrawl-clone` marker file an earlier clone left there. Any other folder (your home folder, a repository, a system folder) is refused before any request is sent. Every file is written inside the output folder: names come from the URL paths of the site, without `..` segments or control characters, and a symbolic link found on the way is refused, not followed.
+
+The result gives the number of pages and assets saved, and lists apart the ones that were not, each with its reason.
 
 ```
 "Save a local copy of https://example.com in ~/deepcrawl-clones"
@@ -177,7 +183,7 @@ Saves a page to a local folder: its HTML, and the stylesheets, scripts, images, 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `url` | required | Page URL to copy |
-| `outputDir` | `~/deepcrawl-clones/<domain>` | Output folder (dots in the domain become underscores) |
+| `outputDir` | `~/deepcrawl-clones/<host>` | Absolute path of the output folder: new, empty, or created by an earlier clone (in the default, dots in the host become underscores) |
 | `depth` | `0` | Link depth: 0 = this page only, 1+ = follow same-origin links |
 | `jsRender` | `false` | Render with Playwright's Chromium when it is installed |
 
@@ -192,18 +198,35 @@ A copy is most faithful for a single static page at the root of a site. [Known l
 | Concurrency | 5 pages at a time for a crawl; one request at a time for the other tools |
 | Timeout | 15 s per request (10 s for a sitemap, 5 s for `robots.txt`) |
 | Retries | none |
-| Redirects | followed |
+| URL schemes | `http` and `https` only; `file:`, `data:`, `ftp:` and the rest are refused, as are URLs with a user name or password |
+| Local and private addresses | refused unless `DEEPCRAWL_ALLOW_PRIVATE=1`: the host is resolved and the request is refused when one of its addresses is loopback, private, link-local, carrier-grade NAT, multicast or reserved (IPv4, IPv6, and IPv4 carried in IPv6) |
+| Redirects | followed one by one, 5 at most, each checked like a first request |
+| Response size | 10 MiB per response, counted after decompression; a larger one is dropped and reported |
+| Download size per call | 100 MiB for one tool call, all responses together; the call then stops and says so |
 | Cookies, logins, forms | none sent, none filled |
 | User agent | one of seven desktop browser strings (Chrome, Safari, Firefox, Edge), chosen at random per request |
 | `robots.txt` rules | not read |
 
-On `main`, not yet published to npm: the server also sends the MCP client a short usage note at connection. See the [changelog](CHANGELOG.md).
+Not yet published to npm: the protections of this table that 1.1.1 lacks (schemes, local addresses, redirect checks, size limits), and the short usage note the server sends the MCP client at connection. See the [changelog](CHANGELOG.md).
+
+### Settings
+
+Environment variables, set in the `env` of the MCP entry:
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `DEEPCRAWL_ALLOW_PRIVATE` | unset | `1` allows requests to loopback, private and reserved addresses, for example to read `http://localhost:5173`. It opens your whole local network to the agent, cloud metadata addresses included: set it only where that is acceptable. It does not allow other schemes than `http` and `https`. |
+| `DEEPCRAWL_MAX_RESPONSE_BYTES` | `10485760` (10 MiB) | Largest response kept, in bytes |
+| `DEEPCRAWL_MAX_TOTAL_BYTES` | `104857600` (100 MiB) | Most bytes one tool call may download, in bytes |
+| `SOFLUTION_AUTO_UPDATE`, `NO_UPDATE_NOTIFIER` | unset | `SOFLUTION_AUTO_UPDATE=0` or `NO_UPDATE_NOTIFIER=1` turns automatic updates off ([Automatic updates](#automatic-updates)) |
+
+A size limit that is not a positive whole number makes every tool call fail with a message that names the variable.
 
 ## Your data
 
 - **What it reads.** The URLs the agent passes to it, and the pages and files those URLs lead to. It does not read your files, your browser profile, your cookies or your history.
 - **What it writes.**
-  - `deepcrawl_clone` writes the copied files under `~/deepcrawl-clones/<domain>/`, or under the folder the agent names.
+  - `deepcrawl_clone` writes the copied files, and a `.deepcrawl-clone` marker file, under `~/deepcrawl-clones/<host>/` or under the folder the agent names, when that folder is new, empty or already marked.
   - The supervisor writes under `~/.soflution/mcp/deepcrawl-mcp/`: `state.json` (the installed version and the versions it dropped), a lock file during an install, and one folder per installed version.
   - `deepcrawl_scrape`, `deepcrawl_crawl` and `deepcrawl_map` write nothing to disk. There is no cache, no history and no log file. Start-up and update messages go to stderr, which your MCP client may keep in its own logs.
 - **What goes on the network.**
@@ -248,31 +271,31 @@ deepcrawl installs no service, no login item and no hook, and changes no setting
 **Sites it cannot read**
 
 - Pages behind a login, a paywall or a cookie wall. It sends no cookies and fills no forms.
-- Sites protected against robots. Rotating the user agent and adding delays gets past simple filters only; a CAPTCHA or a browser check stops it, with or without `jsRender`. The user-agent strings date from early 2024 (Chrome 121 and 122, Firefox 123, Safari 17.3), and the Chrome client-hint headers are sent whichever user agent was picked.
-- A page that answers with an HTTP error is reported as `Failed to fetch <url>`, without the status code.
+- Sites protected against robots. Rotating the user agent and adding delays gets past simple filters only; a CAPTCHA or a browser check stops it, with or without `jsRender`. The user-agent strings date from early 2024 (Chrome 121 and 122, Firefox 123, Safari 17.3).
+- A page that answers with an HTTP error is reported with its status (`HTTP 404 from <url>`), not read. With `jsRender`, the error page itself is returned instead.
+- Your own machine and network, unless you set `DEEPCRAWL_ALLOW_PRIVATE=1` ([Settings](#settings)).
 - PDF and other non-HTML documents are not converted.
 
 **Crawl and map**
 
 - 100 pages at most per crawl, and 2,000 characters of markdown per page in the result.
-- The crawl stays on the origin of the URL you give. If that URL redirects to another host (for example from `example.com` to `www.example.com`), only the first page is returned. Give the final address.
+- The crawl stays on one origin, the one the URL you give leads to. Links to `http://` pages of an `https://` site, or to another subdomain, are not followed.
 - URLs that differ only by their query string or `#fragment` count as different pages.
-- `deepcrawl_map` does not open the sitemaps listed in a sitemap index (it lists the sitemap files themselves), does not read compressed sitemaps (`.xml.gz`), and takes only the links of the one page you give it. On a site without a sitemap, expect a partial list. URLs found in a sitemap are not filtered by host.
+- `deepcrawl_map` does not open the sitemaps listed in a sitemap index (it lists the sitemap files themselves), does not read compressed sitemaps (`.xml.gz`), and takes only the links of the one page you give it. On a site without a sitemap, expect a partial list.
 
 **Clone**
 
-- Not copied: files referenced from inside a stylesheet (most web fonts and CSS background images), inline-style backgrounds, `srcset` and `<picture>` sources, video and audio, and anything the page loads with JavaScript at run time.
+- Not copied: `srcset` and `<picture>` sources, video and audio, files referenced from a `<style>` block or from a stylesheet reached through `@import` (the imported stylesheet itself is saved), and anything the page loads with JavaScript at run time.
+- Stylesheets are saved as they are. A relative `url(...)` in them keeps working; one that starts with `/` or names another host still points to the original.
 - Local paths are written relative to the output folder. A page that is not at the root of the site is saved in a subfolder (`/pricing` becomes `pricing/index.html`), and its rewritten references then point to the wrong place.
 - Links between pages are not rewritten; they still point to the live site or to absolute paths.
 - Files are named after the URL path only. Two URLs with the same path and different query strings, or the same path on two hosts, overwrite each other.
-- With `depth` 1 or more, the 100-page cap is applied when links are queued, not when pages are fetched, so a page with many links can lead to more than 100 pages being fetched.
-- The page and asset counts in the result include the ones that failed to download.
+- A page reached through a redirect is saved under the path of its final address.
 
 **Other**
 
-- No size limit on a response: a very large page is read whole into memory.
-- `jsRender` starts one browser per page, and up to five at once during a crawl.
-- At start-up the log reads "JS rendering: ON" as soon as the Playwright library is found, even when no Chromium is installed.
+- A response over the size limit is dropped whole, not cut: a page of 11 MiB is an error, not 10 MiB of text.
+- `jsRender` starts one browser per page, and up to five at once during a crawl. Inside a rendered page, the per-response limit applies to the final HTML only; the files the page loads count against the per-call limit.
 - Nothing here was measured or reviewed by a third party.
 
 ## How it compares
