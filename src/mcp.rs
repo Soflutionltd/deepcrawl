@@ -23,9 +23,12 @@ use crate::fetch::http::ClientError;
 use crate::fetch::ladder::{Ladder, Reading, Start};
 use crate::proxy::Proxy;
 use crate::site::{CRAWL_BUDGET, Crawl, CrawlRequest, CrawledPage, Scope, Site, SiteMap};
+use crate::track::{Comparison, Tracker, moment};
 
 const SERVER_NAME: &str = "deepcrawl-mcp";
 const LISTED_LINKS: usize = 50;
+/// The most changed lines listed on each side of a comparison.
+const LISTED_CHANGES: usize = 100;
 /// Stays under what MCP clients accept in one tool result.
 const DEFAULT_MAX_CHARS: usize = 60_000;
 const DEFAULT_MAP_URLS: usize = 200;
@@ -89,7 +92,9 @@ Never use it to log in, create an account, post a message, place an order or acc
 deepcrawl_screenshot returns an image of the page as the Chrome installed on this machine displays it (1366 x 900 by default, or the whole page with fullPage, cut at 8000 pixels of height): \
 use it for what a page looks like (layout, design, charts), and deepcrawl_scrape for what it says. It needs Chrome and takes a few seconds. \
 width goes from 320 to 2560 pixels and height from 320 to 8000. An image over 5 MB once encoded is refused with what to ask for instead (format: \"jpeg\", a smaller width, or the window only).\n\
-deepcrawl_scrape reads one page: title, description, the engine that read it, markdown, then the images and links found on it.\n\
+deepcrawl_scrape reads one page: title, description, the engine that read it, markdown, then the images and links found on it. \
+With trackChanges: true it first says what changed since the last reading of that page made with trackChanges: the lines that appeared and the lines that disappeared (a line that only moved is not a change), \
+then keeps this reading as the new reference, on this machine, for as long as it is not replaced. The first tracked reading has nothing to compare with. Use it to watch a price, a status page or a changelog between two conversations.\n\
 deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from its sitemaps, robots.txt and the links of the given page. It reads one page, not the site.\n\
 deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
 Both take includePaths and excludePaths, regular expressions looked for in the path of a page with its query (\"^/docs/\", \"/tag/\", \"page=\\d+\"), and the crawl takes maxDepth, the number of links followed from the first page: \
@@ -141,6 +146,10 @@ pub struct ScrapeRequest {
         description = "Position du premier caractère de markdown à retourner, pour lire la suite d'une page coupée (défaut: 0)"
     )]
     pub offset: Option<usize>,
+    #[schemars(
+        description = "Comparer la page avec sa dernière lecture faite avec ce paramètre, dire quelles lignes sont apparues ou ont disparu, puis garder cette lecture comme nouvelle référence (défaut: false)"
+    )]
+    pub track_changes: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -365,6 +374,8 @@ impl Window {
 pub struct Deepcrawl {
     ladder: Arc<Ladder>,
     site: Arc<Site>,
+    /// `None` when this system has no cache directory to keep references in.
+    tracker: Option<Tracker>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -372,11 +383,40 @@ impl Deepcrawl {
     /// The server, every engine going through the proxy when there is one.
     pub fn new(proxy: Option<Proxy>) -> Result<Self, ClientError> {
         let ladder = Arc::new(Ladder::with_proxy(proxy)?);
+        let cache = Cache::locate();
         Ok(Self {
-            site: Arc::new(Site::new(Arc::clone(&ladder), Cache::locate())),
+            tracker: cache
+                .as_ref()
+                .map(|cache| Tracker::at(cache.tracked_directory())),
+            site: Arc::new(Site::new(Arc::clone(&ladder), cache)),
             ladder,
             tool_router: Self::tool_router(),
         })
+    }
+
+    /// What changed on the page since its last tracked reading, as the section that
+    /// opens the result. The page itself was read: what goes wrong here is said, not fatal.
+    async fn changes_of(&self, reading: &Reading, view: &str) -> String {
+        let heading = "## Changes";
+        // An error page or a consent screen compared with the real page would report
+        // the whole page as changed, and then replace the good reference.
+        if reading.caveat.is_some() {
+            return format!(
+                "{heading}\nNot compared: this reading is in doubt (see the warning below), and the reference of the page was left as it was."
+            );
+        }
+        let Some(tracker) = &self.tracker else {
+            return format!(
+                "{heading}\nNot compared: this system has no cache directory to keep the reference of a page in."
+            );
+        };
+        match tracker
+            .compare_and_keep(&reading.page_url, view, &reading.extracted.markdown)
+            .await
+        {
+            Ok(comparison) => render_changes(&comparison),
+            Err(error) => format!("{heading}\nNot compared: {error}."),
+        }
     }
 
     /// Quits the browser the server may have started.
@@ -412,14 +452,22 @@ impl Deepcrawl {
                 "Erreur: maxChars must be at least 1",
             )]);
         }
-        match self.ladder.read(&request.url, options, start).await {
-            Ok(reading) => {
-                CallToolResult::success(vec![ContentBlock::text(render_scrape(&reading, window))])
-            }
+        let reading = match self.ladder.read(&request.url, options, start).await {
+            Ok(reading) => reading,
             Err(error) => {
-                CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
+                return CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))]);
             }
+        };
+        let mut text = render_scrape(&reading, window);
+        if request.track_changes.unwrap_or(false) {
+            let view = if options.main_content_only {
+                "article"
+            } else {
+                "page"
+            };
+            text = format!("{}\n\n{text}", self.changes_of(&reading, view).await);
         }
+        CallToolResult::success(vec![ContentBlock::text(text)])
     }
 
     #[tool(
@@ -947,6 +995,46 @@ fn scope_asked(
         exclude.as_deref().unwrap_or_default(),
         max_depth,
     )
+}
+
+fn render_changes(comparison: &Comparison) -> String {
+    let listed = |mark: &str, lines: &[String]| {
+        let mut list: Vec<String> = lines
+            .iter()
+            .take(LISTED_CHANGES)
+            .map(|line| format!("{mark} {line}"))
+            .collect();
+        if lines.len() > LISTED_CHANGES {
+            list.push(format!("... and {} more", lines.len() - LISTED_CHANGES));
+        }
+        list.join("\n")
+    };
+    match comparison {
+        Comparison::First => "## Changes\nFirst tracked reading of this page: it is kept as the reference. Call again with trackChanges later to see what changed.".to_owned(),
+        Comparison::Same { since } => format!(
+            "## Changes\nNo change since the reading of {}.",
+            moment(*since)
+        ),
+        Comparison::Changed {
+            since,
+            added,
+            removed,
+        } => {
+            let mut sections = vec![format!(
+                "## Changes since the reading of {}\n{} lines appeared, {} disappeared. A line that only moved is not listed.",
+                moment(*since),
+                added.len(),
+                removed.len()
+            )];
+            if !added.is_empty() {
+                sections.push(format!("**Appeared:**\n{}", listed("+", added)));
+            }
+            if !removed.is_empty() {
+                sections.push(format!("**Disappeared:**\n{}", listed("-", removed)));
+            }
+            sections.join("\n\n")
+        }
+    }
 }
 
 /// The screenshot a request asks for, or why it cannot be taken.
@@ -1583,6 +1671,34 @@ mod tests {
         );
         let nothing = render_batch(vec![Err("https://example.org/a: refused".to_owned())], VIEW);
         assert_eq!(nothing.read, 0);
+    }
+
+    #[test]
+    fn changes_are_listed_by_what_appeared_and_what_disappeared() {
+        assert!(render_changes(&Comparison::First).contains("it is kept as the reference"));
+        assert_eq!(
+            render_changes(&Comparison::Same {
+                since: 1_796_133_780
+            }),
+            "## Changes\nNo change since the reading of 2026-12-01 14:03 UTC."
+        );
+        let changed = Comparison::Changed {
+            since: 1_796_133_780,
+            added: vec!["Pro: 59 €".to_owned()],
+            removed: vec!["Pro: 49 €".to_owned(), "Free trial".to_owned()],
+        };
+        assert_eq!(
+            render_changes(&changed),
+            "## Changes since the reading of 2026-12-01 14:03 UTC\n1 lines appeared, 2 disappeared. A line that only moved is not listed.\n\n**Appeared:**\n+ Pro: 59 €\n\n**Disappeared:**\n- Pro: 49 €\n- Free trial"
+        );
+        let many = Comparison::Changed {
+            since: 0,
+            added: vec!["new".to_owned(); LISTED_CHANGES + 5],
+            removed: Vec::new(),
+        };
+        let rendered = render_changes(&many);
+        assert!(rendered.ends_with("+ new\n... and 5 more"), "{rendered}");
+        assert!(!rendered.contains("Disappeared"));
     }
 
     #[test]

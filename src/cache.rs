@@ -68,6 +68,12 @@ impl Cache {
         Self { directory }
     }
 
+    /// Where the references of tracked pages are kept: a folder of this directory, which
+    /// the sweep of the cache leaves alone.
+    pub fn tracked_directory(&self) -> PathBuf {
+        self.directory.join("tracked")
+    }
+
     /// The reading stored for this address, when there is one no older than `max_age`.
     ///
     /// A missing, unreadable or outdated entry is a miss: the page is then read again.

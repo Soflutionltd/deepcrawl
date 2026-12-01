@@ -16,6 +16,7 @@ mod proxy;
 mod robots;
 mod site;
 mod sitemap;
+mod track;
 
 use std::ffi::OsStr;
 use std::process::ExitCode;
