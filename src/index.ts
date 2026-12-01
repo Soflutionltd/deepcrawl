@@ -13,6 +13,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { attachUpdateNotice, startUpdateCheck } from "./update-notice.js";
+import { ByteBudget, RefusedError, assertUrlAllowed, assertUrlResolvesAllowed, currentPolicy, fetchGuarded, startGuardProxy } from "./net.js";
 import { z } from "zod";
 import * as cheerio from "cheerio";
 import TurndownService from "turndown";
@@ -88,33 +89,47 @@ function getHeaders(): Record<string, string> {
 
 async function fetchWithPlaywright(url: string, timeoutMs = DEFAULT_TIMEOUT): Promise<{ html: string; finalUrl: string; status: number } | null> {
   if (!playwright) return null;
+  const policy = currentPolicy();
+  await assertUrlResolvesAllowed(url, policy);
+  // The browser resolves names and follows redirects on its own: all its traffic goes through the guard proxy.
+  const proxy = await startGuardProxy(policy, new ByteBudget(Infinity));
   let browser;
   try {
-    browser = await playwright.chromium.launch({ headless: true });
+    browser = await playwright.chromium.launch({ headless: true, proxy: { server: proxy.url, bypass: "<-loopback>" } });
     const context = await browser.newContext({
       userAgent: randomUA(),
       viewport: { width: 1920, height: 1080 },
       locale: "en-US",
+      serviceWorkers: "block",
     });
+    // Schemes that never reach the proxy (file:, ftp:, chrome:...) are cut here; data: and blob: stay in the page.
+    await context.route("**/*", (route: any) =>
+      /^(https?|data|blob):/i.test(route.request().url()) ? route.continue() : route.abort("blockedbyclient"),
+    );
     const page = await context.newPage();
     const response = await page.goto(url, { waitUntil: "networkidle", timeout: timeoutMs });
     if (!response) return null;
+    const refusal = proxy.refusalFor(response.url());
+    if (refusal) throw new RefusedError(refusal);
     // Wait for dynamic content
     await page.waitForTimeout(1500);
     const html = await page.content();
     const finalUrl = page.url();
     const status = response.status();
-    await browser.close();
     return { html, finalUrl, status };
-  } catch {
-    if (browser) await browser.close().catch(() => {});
+  } catch (error) {
+    if (error instanceof RefusedError) throw error;
     return null;
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    await proxy.close();
   }
 }
 
 // ─── Standard Fetch ──────────────────────────────────────────────────
 
-async function fetchPage(url: string, timeoutMs = DEFAULT_TIMEOUT, jsRender = false): Promise<{ html: string; finalUrl: string; status: number } | null> {
+async function fetchPage(url: string, timeoutMs = DEFAULT_TIMEOUT, jsRender = false): Promise<{ html: string; finalUrl: string; status: number }> {
+  assertUrlAllowed(url);
   // Try Playwright first if JS rendering requested and available
   if (jsRender && playwrightAvailable) {
     const result = await fetchWithPlaywright(url, timeoutMs);
@@ -123,27 +138,17 @@ async function fetchPage(url: string, timeoutMs = DEFAULT_TIMEOUT, jsRender = fa
   }
   
   await randomDelay();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { signal: controller.signal, redirect: "follow", headers: getHeaders() });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const html = await res.text();
-    return { html, finalUrl: res.url, status: res.status };
-  } catch { clearTimeout(timer); return null; }
+  const res = await fetchGuarded(url, { timeoutMs, headers: getHeaders(), maxBytes: Infinity });
+  if (res.status < 200 || res.status > 299) throw new Error(`HTTP ${res.status} from ${res.finalUrl}`);
+  return { html: res.body.toString("utf8"), finalUrl: res.finalUrl, status: res.status };
 }
 
-async function fetchBinary(url: string, timeoutMs = DEFAULT_TIMEOUT): Promise<Buffer | null> {
+async function fetchBinary(url: string, timeoutMs = DEFAULT_TIMEOUT): Promise<Buffer> {
+  assertUrlAllowed(url);
   await randomDelay(100, 600);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { signal: controller.signal, redirect: "follow", headers: { "User-Agent": randomUA() } });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    return Buffer.from(await res.arrayBuffer());
-  } catch { clearTimeout(timer); return null; }
+  const res = await fetchGuarded(url, { timeoutMs, headers: { "User-Agent": randomUA() }, maxBytes: Infinity });
+  if (res.status < 200 || res.status > 299) throw new Error(`HTTP ${res.status} from ${res.finalUrl}`);
+  return res.body;
 }
 
 // ─── Turndown (HTML → Markdown) ──────────────────────────────────────
@@ -201,7 +206,6 @@ interface ScrapeResult {
 
 async function scrapePage(url: string, options: { includeLinks?: boolean; includeImages?: boolean; mainContentOnly?: boolean; jsRender?: boolean } = {}): Promise<ScrapeResult> {
   const page = await fetchPage(url, DEFAULT_TIMEOUT, options.jsRender ?? false);
-  if (!page) throw new Error(`Failed to fetch ${url}`);
   
   const $ = cheerio.load(page.html);
   cleanHtml($);
@@ -307,8 +311,13 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
     if (visited.has(pageUrl)) continue;
     visited.add(pageUrl);
     
-    const page = await fetchPage(pageUrl, DEFAULT_TIMEOUT, jsRender);
-    if (!page) continue;
+    let page;
+    try {
+      page = await fetchPage(pageUrl, DEFAULT_TIMEOUT, jsRender);
+    } catch (error) {
+      if (pageUrl === url) throw error;
+      continue;
+    }
     
     const $ = cheerio.load(page.html);
     
@@ -377,15 +386,13 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
       
       try {
         const data = await fetchBinary(asset.url);
-        if (data) {
-          mkdirSync(dirname(fullPath), { recursive: true });
-          writeFileSync(fullPath, data);
-          totalBytes += data.length;
-          files.push(localPath);
-          
-          // Rewrite URL in HTML
-          asset.el.attr(asset.attr, localPath);
-        }
+        mkdirSync(dirname(fullPath), { recursive: true });
+        writeFileSync(fullPath, data);
+        totalBytes += data.length;
+        files.push(localPath);
+
+        // Rewrite URL in HTML
+        asset.el.attr(asset.attr, localPath);
       } catch {}
     }
     
@@ -494,7 +501,6 @@ async function mapSite(url: string, options: { maxUrls?: number } = {}): Promise
   for (const sitemapUrl of sitemapUrls) {
     try {
       const page = await fetchPage(sitemapUrl, 10000);
-      if (!page) continue;
       // Parse sitemap XML
       const $ = cheerio.load(page.html, { xmlMode: true });
       // Standard sitemap
@@ -517,21 +523,19 @@ async function mapSite(url: string, options: { maxUrls?: number } = {}): Promise
   // Also try robots.txt for sitemap references
   try {
     const robotsPage = await fetchPage(`${baseUrl.origin}/robots.txt`, 5000);
-    if (robotsPage) {
-      const sitemapMatches = robotsPage.html.match(/Sitemap:\s*(.+)/gi);
-      if (sitemapMatches) {
-        for (const match of sitemapMatches) {
-          const smUrl = match.replace(/Sitemap:\s*/i, "").trim();
-          if (!sitemapUrls.includes(smUrl)) {
+    const sitemapMatches = robotsPage.html.match(/Sitemap:\s*(.+)/gi);
+    if (sitemapMatches) {
+      for (const match of sitemapMatches) {
+        const smUrl = match.replace(/Sitemap:\s*/i, "").trim();
+        if (!sitemapUrls.includes(smUrl)) {
+          try {
             const page = await fetchPage(smUrl, 10000);
-            if (page) {
-              const $ = cheerio.load(page.html, { xmlMode: true });
-              $("url > loc").each(function() {
-                const loc = $(this).text().trim();
-                if (loc && urls.size < maxUrls) { urls.add(loc); fromSitemap++; }
-              });
-            }
-          }
+            const $ = cheerio.load(page.html, { xmlMode: true });
+            $("url > loc").each(function() {
+              const loc = $(this).text().trim();
+              if (loc && urls.size < maxUrls) { urls.add(loc); fromSitemap++; }
+            });
+          } catch {}
         }
       }
     }
@@ -569,11 +573,9 @@ async function downloadCssAssets(cssUrl: string, cssContent: string, outputDir: 
       const fullPath = join(outputDir, localPath);
       if (!existsSync(fullPath)) {
         const data = await fetchBinary(assetUrl);
-        if (data) {
-          mkdirSync(dirname(fullPath), { recursive: true });
-          writeFileSync(fullPath, data);
-          count++;
-        }
+        mkdirSync(dirname(fullPath), { recursive: true });
+        writeFileSync(fullPath, data);
+        count++;
       }
     } catch {}
   }
