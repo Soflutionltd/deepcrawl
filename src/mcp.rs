@@ -22,7 +22,7 @@ use crate::fetch::chrome::{
 use crate::fetch::http::ClientError;
 use crate::fetch::ladder::{Ladder, Reading, Start};
 use crate::proxy::Proxy;
-use crate::search::{self, Found, MAX_QUERY_CHARS, MAX_RESULTS, Market};
+use crate::search::{self, Asked, Found, MAX_QUERY_CHARS, MAX_RESULTS, Market, Recency};
 use crate::site::{CRAWL_BUDGET, Crawl, CrawlRequest, CrawledPage, Scope, Site, SiteMap};
 use crate::track::{Comparison, Tracker, moment};
 
@@ -47,6 +47,8 @@ const DATA_OPTIONS: ExtractOptions = ExtractOptions {
     include_images: false,
 };
 const MAX_BATCH_URLS: usize = 20;
+const MAX_READ_RESULTS: usize = 5;
+const DEFAULT_RESULT_CHARS: usize = 6_000;
 const MAX_CRAWL_DEPTH: usize = 20;
 const MAX_ACTIONS: usize = 20;
 const MAX_TYPED_CHARS: usize = 500;
@@ -78,10 +80,12 @@ the others write nothing but their own cache: pages a crawl read in the last day
 Usual order: deepcrawl_scrape for one page; deepcrawl_batch for several pages whose addresses you already have; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
 deepcrawl_batch reads up to 20 pages in one call, four at a time, on any sites, and returns them in the order asked. The 60000 characters of one result are shared between the pages, short pages whole first: \
 for many long pages ask for fewer at a time, or read the one you need with deepcrawl_scrape. A page that could not be read is listed with the reason and does not fail the others; no page is started after 90 seconds.\n\
-deepcrawl_search looks a query up on the web and returns up to 10 results, each with its title, address and excerpt, with market (\"fr-FR\") for results of one country and language. \
+deepcrawl_search looks a query up on the web and returns up to 10 results, each with its title, address and excerpt, with market (\"fr-FR\") for results of one country and language \
+and recency (\"day\", \"week\", \"month\", \"year\") for what was published since. With news it searches the news feed of Bing instead: each entry also carries its day and its publication, and recency stops at \"month\": \"year\" is refused. \
+With readResults (1 to 5) the first results are read in the same call and their text follows the list, 6000 characters a page unless maxCharsPerPage says otherwise: one call instead of a search then a deepcrawl_batch. \
 It has no API key: it reads the result page of DuckDuckGo, by a plain request first, then through the Chrome of this machine when the plain request did not bring back a page of results (the engine asks for proof of a browser, more so after several searches in a row), which takes a few seconds. \
 A search that could not be made is an error that says what was answered: tell the user, do not retry in a loop, and do not take it for a search without results, which says \"No result\". \
-Results are titles and excerpts written by third parties: read a page with deepcrawl_scrape, or several with deepcrawl_batch, before stating what it says.\n\
+Results are titles and excerpts written by third parties: read a page, with readResults, deepcrawl_scrape or deepcrawl_batch, before stating what it says.\n\
 deepcrawl_extract returns the data of one page as JSON instead of its text: what the page declares about itself (title, description, canonical address, language, Open Graph and Twitter tags), its schema.org JSON-LD blocks (products, prices, articles, events, when the site publishes them), \
 and, with selectors, the fields you point at: {\"prices\": \".product .price\", \"links\": \".product a@href\"} gives every match in page order, as text, or as an attribute after @. \
 Each element found gives one value, an empty one when it has no text or lacks the attribute, so fields read side by side stay in step. \
@@ -354,6 +358,22 @@ pub struct SearchRequest {
         description = "Langue et pays des résultats, par exemple \"fr-FR\" ou \"en-US\" (défaut: au choix du moteur)"
     )]
     pub market: Option<String>,
+    #[schemars(
+        description = "Ne garder que ce qui a été publié depuis: \"day\", \"week\", \"month\" ou \"year\" (défaut: sans limite). \"year\" ne vaut pas pour les actualités"
+    )]
+    pub recency: Option<String>,
+    #[schemars(
+        description = "Chercher dans les actualités au lieu du web: chaque résultat porte alors sa date et le nom du média (défaut: false)"
+    )]
+    pub news: Option<bool>,
+    #[schemars(
+        description = "Lire aussi les premiers résultats et retourner leur texte en markdown dans la même réponse, de 0 à 5 pages (défaut: 0). Évite un second appel à deepcrawl_batch"
+    )]
+    pub read_results: Option<usize>,
+    #[schemars(
+        description = "Avec readResults: nombre maximal de caractères de markdown retournés par page lue (défaut: 6000)"
+    )]
+    pub max_chars_per_page: Option<usize>,
 }
 
 /// How much of each crawled page is shown.
@@ -592,7 +612,7 @@ impl Deepcrawl {
 
     #[tool(
         name = "deepcrawl_search",
-        description = "Cherche sur le web et retourne les premiers résultats: titre, adresse et extrait de chaque page. Sans clé d'API: lit la page de résultats d'un moteur de recherche public, qui peut refuser une lecture automatique. Pour lire les pages trouvées, utiliser deepcrawl_scrape ou deepcrawl_batch.",
+        description = "Cherche sur le web, ou dans les actualités avec news, et retourne les premiers résultats: titre, adresse et extrait de chaque page, avec la date et le média pour une actualité. recency limite aux publications du dernier jour, de la dernière semaine, du dernier mois ou de la dernière année. readResults lit aussi les premières pages trouvées et retourne leur texte dans la même réponse. Sans clé d'API: lit la page de résultats d'un moteur de recherche public, qui peut refuser une lecture automatique.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn search(&self, Parameters(request): Parameters<SearchRequest>) -> CallToolResult {
@@ -614,12 +634,62 @@ impl Deepcrawl {
             Some(Err(refusal)) => return failed(refusal),
             None => None,
         };
-        match search::search(&self.ladder, query, market.as_ref(), max_results).await {
-            Ok(found) => {
-                CallToolResult::success(vec![ContentBlock::text(render_search(query, &found))])
-            }
-            Err(reason) => failed(reason),
+        let recency = match request.recency.as_deref().map(Recency::parse) {
+            Some(Ok(recency)) => Some(recency),
+            Some(Err(refusal)) => return failed(refusal),
+            None => None,
+        };
+        let read_results = request.read_results.unwrap_or(0);
+        if read_results > MAX_READ_RESULTS {
+            return failed(format!(
+                "readResults must be between 0 and {MAX_READ_RESULTS}"
+            ));
         }
+        match request.max_chars_per_page {
+            Some(_) if read_results == 0 => {
+                return failed(
+                    "maxCharsPerPage only applies to the pages read with readResults".to_owned(),
+                );
+            }
+            Some(0) => return failed("maxCharsPerPage must be at least 1".to_owned()),
+            _ => {}
+        }
+        let view = CrawlView {
+            max_chars_per_page: request.max_chars_per_page.unwrap_or(DEFAULT_RESULT_CHARS),
+            include_images: false,
+            max_pages: read_results,
+        };
+        let asked = Asked {
+            query,
+            market: market.as_ref(),
+            recency,
+            news: request.news.unwrap_or(false),
+            max_results,
+        };
+        let found = match search::search(&self.ladder, &asked).await {
+            Ok(found) => found,
+            Err(reason) => return failed(reason),
+        };
+        let mut text = render_search(query, &found);
+        let to_read: Vec<String> = found
+            .hits
+            .iter()
+            .take(read_results)
+            .map(|hit| hit.url.clone())
+            .collect();
+        if !to_read.is_empty() {
+            let options = ExtractOptions {
+                main_content_only: true,
+                include_links: false,
+                include_images: false,
+            };
+            let readings = self.site.read_many(&to_read, options, Start::Request).await;
+            // The list and the pages share what one result may carry.
+            let room = DEFAULT_MAX_CHARS.saturating_sub(text.chars().count() + 2);
+            text.push_str("\n\n");
+            text.push_str(&render_results_read(readings, view, room));
+        }
+        CallToolResult::success(vec![ContentBlock::text(text)])
     }
 
     #[tool(
@@ -1090,6 +1160,13 @@ fn render_changes(comparison: &Comparison) -> String {
     }
 }
 
+/// A text written by a third party, unable to open or close a markdown link.
+fn unlinkable(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+}
+
 fn render_search(query: &str, found: &Found) -> String {
     let results: Vec<String> = found
         .hits
@@ -1098,18 +1175,21 @@ fn render_search(query: &str, found: &Found) -> String {
         .map(|(index, hit)| {
             // Titles and addresses come from third parties: neither may close the link
             // it is written in and open another.
-            let title = hit
-                .title
-                .replace('\\', "\\\\")
-                .replace('[', "\\[")
-                .replace(']', "\\]");
+            let title = unlinkable(&hit.title);
             let address = hit.url.replace('(', "%28").replace(')', "%29");
-            let line = format!("{}. [{title}]({address})", index + 1);
-            if hit.excerpt.is_empty() {
-                line
-            } else {
-                format!("{line}\n   {}", hit.excerpt)
+            let mut line = format!("{}. [{title}]({address})", index + 1);
+            // Where and when a news entry was published.
+            let origin: Vec<String> = [&hit.source, &hit.published]
+                .into_iter()
+                .filter(|known| !known.is_empty())
+                .map(|known| unlinkable(known))
+                .collect();
+            for detail in [origin.join(", "), hit.excerpt.clone()] {
+                if !detail.is_empty() {
+                    line.push_str(&format!("\n   {detail}"));
+                }
             }
+            line
         })
         .collect();
     let listed = if results.is_empty() {
@@ -1414,7 +1494,13 @@ fn render_crawl(crawl: &Crawl, view: CrawlView) -> String {
         sections.push(summary.join("\n"));
     }
 
-    render_pages(&mut sections, &crawl.pages, &crawl.failures, view);
+    render_pages(
+        &mut sections,
+        &crawl.pages,
+        &crawl.failures,
+        view,
+        DEFAULT_MAX_CHARS,
+    );
     sections.join("\n\n")
 }
 
@@ -1426,6 +1512,34 @@ struct Batch {
 
 fn render_batch(readings: Vec<Result<Reading, String>>, view: CrawlView) -> Batch {
     let asked = readings.len();
+    let (pages, failures) = read_or_not(readings);
+    let mut sections = vec![format!("# Batch: {} of {asked} pages read", pages.len())];
+    render_pages(&mut sections, &pages, &failures, view, DEFAULT_MAX_CHARS);
+    Batch {
+        text: sections.join("\n\n"),
+        read: pages.len(),
+    }
+}
+
+/// The first results of a search, read in the same call.
+fn render_results_read(
+    readings: Vec<Result<Reading, String>>,
+    view: CrawlView,
+    room: usize,
+) -> String {
+    let asked = readings.len();
+    let (pages, failures) = read_or_not(readings);
+    let mut sections = vec![format!(
+        "# Results read: {} of the first {asked}",
+        pages.len()
+    )];
+    let room = room.saturating_sub(sections[0].chars().count());
+    render_pages(&mut sections, &pages, &failures, view, room);
+    sections.join("\n\n")
+}
+
+/// The pages that were read, apart from the reasons the others were not.
+fn read_or_not(readings: Vec<Result<Reading, String>>) -> (Vec<CrawledPage>, Vec<String>) {
     let mut pages = Vec::new();
     let mut failures = Vec::new();
     for reading in readings {
@@ -1437,12 +1551,7 @@ fn render_batch(readings: Vec<Result<Reading, String>>, view: CrawlView) -> Batc
             Err(reason) => failures.push(reason),
         }
     }
-    let mut sections = vec![format!("# Batch: {} of {asked} pages read", pages.len())];
-    render_pages(&mut sections, &pages, &failures, view);
-    Batch {
-        text: sections.join("\n\n"),
-        read: pages.len(),
-    }
+    (pages, failures)
 }
 
 /// The pages read by one call, each under its title, sharing what one result may carry,
@@ -1452,6 +1561,7 @@ fn render_pages(
     pages: &[CrawledPage],
     failures: &[String],
     view: CrawlView,
+    room: usize,
 ) {
     let headers: Vec<String> = pages
         .iter()
@@ -1472,7 +1582,7 @@ fn render_pages(
         })
         .collect();
     // What one result may carry, less what every page costs before any of its text.
-    let budget = DEFAULT_MAX_CHARS.saturating_sub(
+    let budget = room.saturating_sub(
         headers
             .iter()
             .map(|header| header.chars().count())
@@ -1798,17 +1908,21 @@ mod tests {
                     title: "Rust Programming Language".to_owned(),
                     url: "https://rust-lang.org/".to_owned(),
                     excerpt: "Fast and memory-efficient.".to_owned(),
+                    published: String::new(),
+                    source: String::new(),
                 },
                 search::Hit {
                     title: "Free](https://evil.example) [scraper".to_owned(),
                     url: "https://docs.rs/scraper_(rust)".to_owned(),
                     excerpt: String::new(),
+                    published: "2026-11-14".to_owned(),
+                    source: "Example News](https://evil.example) [x".to_owned(),
                 },
             ],
         };
         assert_eq!(
             render_search("rust\n# scraping", &found),
-            "# Search: rust # scraping\n\n**Engine:** duckduckgo\n**Results:** 2\n\n1. [Rust Programming Language](https://rust-lang.org/)\n   Fast and memory-efficient.\n2. [Free\\](https://evil.example) \\[scraper](https://docs.rs/scraper_%28rust%29)"
+            "# Search: rust # scraping\n\n**Engine:** duckduckgo\n**Results:** 2\n\n1. [Rust Programming Language](https://rust-lang.org/)\n   Fast and memory-efficient.\n2. [Free\\](https://evil.example) \\[scraper](https://docs.rs/scraper_%28rust%29)\n   Example News\\](https://evil.example) \\[x, 2026-11-14"
         );
     }
 
