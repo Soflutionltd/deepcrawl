@@ -45,7 +45,7 @@ Node 18.17 or later is needed to start it; the server itself is the executable n
 | `deepcrawl_scrape` | One page as clean markdown, with its title, description, images and links. Reads PDFs as text. `trackChanges` says what changed since the last tracked reading. |
 | `deepcrawl_batch` | Up to 20 pages in one call, four at a time, in the order asked. |
 | `deepcrawl_search` | A web search: up to 10 results with title, address and excerpt. |
-| `deepcrawl_map` | The addresses of a site, from its sitemaps, robots.txt and the links of a page. |
+| `deepcrawl_map` | The addresses of a site, from its sitemaps and robots.txt, or by following its links when it has no sitemap. |
 | `deepcrawl_crawl` | Follows the links of a site and returns the start of each page. Respects robots.txt. `includePaths`, `excludePaths` and `maxDepth` keep it to the part you need. |
 | `deepcrawl_extract` | The data of a page as JSON: metadata, schema.org JSON-LD, and the fields you point at with CSS selectors. |
 | `deepcrawl_screenshot` | The page as Chrome displays it: the window or the whole page, PNG or JPEG, at the width you ask for. |

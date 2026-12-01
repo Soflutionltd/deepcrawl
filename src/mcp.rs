@@ -101,7 +101,7 @@ width goes from 320 to 2560 pixels and height from 320 to 8000. An image over 5 
 deepcrawl_scrape reads one page: title, description, the engine that read it, markdown, then the images and links found on it. \
 With trackChanges: true it first says what changed since the last reading of that page made with trackChanges: the lines that appeared and the lines that disappeared (a line that only moved is not a change), \
 then keeps this reading as the new reference, on this machine, for as long as it is not replaced. The first tracked reading has nothing to compare with. Use it to watch a price, a status page or a changelog between two conversations.\n\
-deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from its sitemaps, robots.txt and the links of the given page. It reads one page, not the site.\n\
+deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from its sitemaps, robots.txt and the links of the given page. With a sitemap it reads one page; a site that has none is mapped by following its links two levels down, reading 20 pages at most.\n\
 deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
 Both take includePaths and excludePaths, regular expressions looked for in the path of a page with its query (\"^/docs/\", \"/tag/\", \"page=\\d+\"), and the crawl takes maxDepth, the number of links followed from the first page: \
 narrow a crawl to the part of the site you need instead of raising maxPages. The page asked for is always read; the result says how many links were left out. \
@@ -704,7 +704,7 @@ impl Deepcrawl {
 
     #[tool(
         name = "deepcrawl_map",
-        description = "Liste les adresses d'un site à partir de ses sitemaps, de son robots.txt et des liens de la page donnée. Utile avant un crawl pour voir l'étendue du site. Ne lit qu'une page. Sans clé d'API.",
+        description = "Liste les adresses d'un site à partir de ses sitemaps, de son robots.txt et des liens de la page donnée. Utile avant un crawl pour voir l'étendue du site. Ne lit qu'une page quand le site a un sitemap ; sinon suit ses liens sur deux niveaux, 20 pages lues au plus. Sans clé d'API.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn map(&self, Parameters(request): Parameters<MapRequest>) -> CallToolResult {
@@ -1347,7 +1347,7 @@ fn render_map(map: &SiteMap) -> String {
             "**From sitemaps:** {} ({} sitemap files read)",
             map.from_sitemaps, map.sitemap_files
         ),
-        format!("**From the links of the page:** {}", map.from_links),
+        format!("**From links:** {}", map.from_links),
     ];
     if map.found > map.urls.len() {
         summary.push(if map.urls.len() < MAX_MAP_URLS {
@@ -2087,7 +2087,7 @@ mod tests {
         };
         assert_eq!(
             render_map(&map),
-            "# Site map: example.org\n\n**URLs found:** 5\n**From sitemaps:** 4 (2 sitemap files read)\n**From the links of the page:** 1\nOnly the first 2 are listed: raise maxUrls (up to 500) for more.\nNote: https://example.org/news.xml: HTTP 404\n\n## URLs\n- https://example.org/\n- https://example.org/a"
+            "# Site map: example.org\n\n**URLs found:** 5\n**From sitemaps:** 4 (2 sitemap files read)\n**From links:** 1\nOnly the first 2 are listed: raise maxUrls (up to 500) for more.\nNote: https://example.org/news.xml: HTTP 404\n\n## URLs\n- https://example.org/\n- https://example.org/a"
         );
     }
 

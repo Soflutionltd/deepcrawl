@@ -21,6 +21,12 @@ const CRAWL_CONCURRENCY: usize = 4;
 pub const CRAWL_BUDGET: Duration = Duration::from_secs(90);
 const MAP_BUDGET: Duration = Duration::from_secs(45);
 const MAX_SITEMAP_FILES: usize = 20;
+/// A site without a sitemap is mapped by following its links: this many links away from
+/// the page given, and no more than this many pages read for it.
+const MAP_WALK_DEPTH: usize = 2;
+const MAP_WALK_PAGES: usize = 20;
+/// A page read for its links less than this long ago is not read again.
+const MAP_PAGE_AGE: Duration = Duration::from_secs(60 * 60);
 /// Tried in this order when robots.txt declares no sitemap.
 const USUAL_SITEMAPS: [&str; 3] = ["/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml"];
 /// Links to these are files, not pages.
@@ -171,24 +177,36 @@ struct Collected<'a> {
 }
 
 impl Collected<'_> {
-    /// True when the address belongs to the site and was not known yet.
-    fn add(&mut self, address: &str) -> bool {
-        let Some(page) = page_of_site(address, self.site) else {
-            return false;
-        };
+    /// The page, when the address belongs to the site and was not known yet.
+    fn add(&mut self, address: &str) -> Option<Url> {
+        let page = page_of_site(address, self.site)?;
         if !self.scope.admits(&page) {
             self.out_of_scope.insert(page.into());
-            return false;
+            return None;
         }
-        let page = String::from(page);
-        if !self.seen.insert(page.clone()) {
-            return false;
+        if !self.seen.insert(page.to_string()) {
+            return None;
         }
         if self.urls.len() < self.limit {
-            self.urls.push(page);
+            self.urls.push(page.to_string());
         }
-        true
+        Some(page)
     }
+
+    fn is_full(&self) -> bool {
+        self.urls.len() >= self.limit
+    }
+}
+
+/// What following the links of a site added to its map.
+#[derive(Debug, Default)]
+struct Walk {
+    found: usize,
+    pages_read: usize,
+    pages_unread: usize,
+    /// Pages were still waiting when the page limit or the time budget was reached.
+    cut_short: bool,
+    notes: Vec<String>,
 }
 
 struct PageRead {
@@ -274,7 +292,7 @@ impl Site {
                 Ok(file) => {
                     sitemap_files += 1;
                     for page in &file.pages {
-                        if collected.add(page) {
+                        if collected.add(page).is_some() {
                             from_sitemaps += 1;
                         }
                     }
@@ -292,6 +310,7 @@ impl Site {
         }
 
         let mut from_links = 0;
+        let mut to_follow = VecDeque::new();
         match self
             .ladder
             .read(start.as_str(), PAGE_OPTIONS, Start::Request)
@@ -299,8 +318,9 @@ impl Site {
         {
             Ok(reading) => {
                 for link in &reading.extracted.links {
-                    if collected.add(link) {
+                    if let Some(page) = collected.add(link) {
                         from_links += 1;
+                        to_follow.push_back((page, 1));
                     }
                 }
             }
@@ -309,6 +329,33 @@ impl Site {
                 return Err(error);
             }
             Err(error) => notes.push(format!("the links of the page were not read: {error}")),
+        }
+
+        // The sitemaps of a site are its own list of pages; without one, its links are all there is.
+        if sitemap_files == 0 {
+            let walk = self
+                .walk(to_follow, &robots, &mut collected, deadline)
+                .await;
+            from_links += walk.found;
+            if walk.pages_read > 0 {
+                notes.push(format!(
+                    "the site lists no sitemap: {} of its pages were read for their links",
+                    walk.pages_read
+                ));
+            }
+            if walk.pages_unread > 0 {
+                notes.push(format!(
+                    "{} pages could not be read for their links",
+                    walk.pages_unread
+                ));
+            }
+            if walk.cut_short {
+                notes.push(format!(
+                    "links were still waiting to be followed after {MAP_WALK_PAGES} pages or {} s: the list is partial",
+                    MAP_BUDGET.as_secs()
+                ));
+            }
+            notes.extend(walk.notes);
         }
 
         Ok(SiteMap {
@@ -321,6 +368,58 @@ impl Site {
             out_of_scope: collected.out_of_scope.len(),
             notes,
         })
+    }
+
+    /// Follows the links waiting, nearest first, and adds the pages they lead to.
+    /// Pages robots.txt asks crawlers not to read are listed and not read.
+    async fn walk(
+        &self,
+        mut waiting: VecDeque<(Url, usize)>,
+        robots: &Robots,
+        collected: &mut Collected<'_>,
+        deadline: Instant,
+    ) -> Walk {
+        let mut walk = Walk::default();
+        let mut attempted = 0;
+        while !waiting.is_empty() && !collected.is_full() {
+            if attempted >= MAP_WALK_PAGES || Instant::now() >= deadline {
+                walk.cut_short = true;
+                break;
+            }
+            let room = CRAWL_CONCURRENCY.min(MAP_WALK_PAGES - attempted);
+            let mut group = Vec::with_capacity(room);
+            while group.len() < room
+                && let Some((page, depth)) = waiting.pop_front()
+            {
+                if robots.allows(&page) && is_a_page(&page) {
+                    group.push((page, depth));
+                }
+            }
+            attempted += group.len();
+            let read = join_all(
+                group
+                    .iter()
+                    .map(|(page, _)| self.read_page(page, Start::Request, MAP_PAGE_AGE)),
+            )
+            .await;
+            for ((_, depth), outcome) in group.iter().zip(read) {
+                let Ok(page) = outcome else {
+                    walk.pages_unread += 1;
+                    continue;
+                };
+                walk.pages_read += 1;
+                walk.notes.extend(page.cache_trouble);
+                for link in &page.reading.extracted.links {
+                    if let Some(found) = collected.add(link) {
+                        walk.found += 1;
+                        if *depth < MAP_WALK_DEPTH {
+                            waiting.push_back((found, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        walk
     }
 
     pub async fn crawl(&self, request: CrawlRequest<'_>) -> Result<Crawl, ReadError> {
@@ -831,6 +930,90 @@ mod tests {
             ]
         );
         assert!(map.notes.is_empty(), "{:?}", map.notes);
+    }
+
+    #[tokio::test]
+    async fn without_a_sitemap_the_links_of_the_site_are_followed() {
+        let origin = test_server::spawn().await;
+        let start = Url::parse(&format!("{origin}/site/")).expect("test address parses");
+        let site = loopback_site(None);
+        let robots = site.robots(&start).await;
+        let mut collected = Collected {
+            site: &start,
+            scope: &WHOLE_SITE,
+            limit: 200,
+            urls: Vec::new(),
+            seen: HashSet::new(),
+            out_of_scope: HashSet::new(),
+        };
+        collected.add(start.as_str());
+        let first_links = [
+            "/site/a",
+            "/site/b",
+            "/site/private/secret",
+            "/site/manual.pdf",
+        ];
+        let waiting: VecDeque<(Url, usize)> = first_links
+            .iter()
+            .filter_map(|path| collected.add(&format!("{origin}{path}")))
+            .map(|page| (page, 1))
+            .collect();
+
+        let walk = site
+            .walk(
+                waiting,
+                &robots,
+                &mut collected,
+                Instant::now() + MAP_BUDGET,
+            )
+            .await;
+
+        assert_eq!(
+            walk.pages_read, 3,
+            "a, b and c: not the private page, not the file"
+        );
+        assert_eq!(walk.pages_unread, 1, "/site/gone answers 404");
+        assert!(!walk.cut_short);
+        let found: Vec<&str> = collected.urls[first_links.len() + 1..]
+            .iter()
+            .map(|address| address.trim_start_matches(origin.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            ["/site/c", "/site/gone", "/site/away"],
+            "/site/away is two links away: listed, and not read"
+        );
+        assert_eq!(walk.found, found.len());
+    }
+
+    #[tokio::test]
+    async fn following_links_stops_once_enough_pages_are_listed() {
+        let origin = test_server::spawn().await;
+        let start = Url::parse(&format!("{origin}/site/")).expect("test address parses");
+        let site = loopback_site(None);
+        let mut collected = Collected {
+            site: &start,
+            scope: &WHOLE_SITE,
+            limit: 1,
+            urls: Vec::new(),
+            seen: HashSet::new(),
+            out_of_scope: HashSet::new(),
+        };
+        let waiting: VecDeque<(Url, usize)> = collected
+            .add(&format!("{origin}/site/a"))
+            .map(|page| (page, 1))
+            .into_iter()
+            .collect();
+        let walk = site
+            .walk(
+                waiting,
+                &Robots::allow_all(),
+                &mut collected,
+                Instant::now() + MAP_BUDGET,
+            )
+            .await;
+        assert_eq!(walk.pages_read, 0);
+        assert!(!walk.cut_short);
     }
 
     #[tokio::test]
