@@ -5,3 +5,7 @@ target/
 
 mcpb-bundle/
 *.mcpb
+
+# The launcher lives in dist/, the path installations of 1.x start: here it is a source
+# file, kept even where a global ignore file leaves dist folders out.
+!dist/
