@@ -683,7 +683,7 @@ const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { i
 // Tool 1: Scrape single page to markdown
 server.tool(
   "deepcrawl_scrape",
-  "Fetches one web page and returns its content as markdown, with its title, meta description, final URL, image URLs and links. Scripts, styles, iframes and hidden elements are removed.",
+  "Fetches one web page and returns its content as markdown, with its title, meta description, final URL, metadata (Open Graph, author, keywords, robots, viewport), image URLs and links. Scripts, styles, iframes and hidden elements are removed.",
   {
     url: z.string().describe("URL of the page (http or https)"),
     mainContentOnly: z.boolean().optional().describe("Return only the main content container (main, article...) when the page has one (default: true)"),
@@ -701,6 +701,10 @@ server.tool(
         "",
         result.markdown,
       ];
+      const metadata = Object.entries(result.metadata).filter(([, value]) => value);
+      if (metadata.length > 0) {
+        lines.push("", "---", "## Metadata", ...metadata.map(([name, value]) => `- ${name}: ${value.replace(/\s+/g, " ").trim()}`));
+      }
       if (result.images.length > 0) {
         lines.push("", "---", "## Images", ...result.images.map(img => `- ${img}`));
       }
