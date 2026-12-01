@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
+use regex::{Regex, RegexBuilder};
 use url::Url;
 
 use crate::cache::Cache;
@@ -35,6 +36,76 @@ const PAGE_OPTIONS: ExtractOptions = ExtractOptions {
     include_images: true,
 };
 
+pub const MAX_PATTERNS: usize = 20;
+const MAX_PATTERN_LENGTH: usize = 200;
+/// Keeps a pattern written by a caller from compiling into something huge.
+const PATTERN_SIZE_LIMIT: usize = 1 << 20;
+
+/// Which pages of a site a crawl reads or a map lists.
+#[derive(Debug, Default)]
+pub struct Scope {
+    /// When not empty, a page must match one of these.
+    include: Vec<Regex>,
+    /// A page that matches one of these is left out.
+    exclude: Vec<Regex>,
+    /// How many links away from the first page a crawl goes; `None` for no limit.
+    max_depth: Option<usize>,
+}
+
+impl Scope {
+    /// Patterns are regular expressions looked for in the path of a page, with its query.
+    pub fn new(
+        include: &[String],
+        exclude: &[String],
+        max_depth: Option<usize>,
+    ) -> Result<Self, String> {
+        let compile = |name: &str, patterns: &[String]| {
+            if patterns.len() > MAX_PATTERNS {
+                return Err(format!(
+                    "{name} holds {} patterns, more than the {MAX_PATTERNS} one call takes",
+                    patterns.len()
+                ));
+            }
+            patterns
+                .iter()
+                .map(|pattern| {
+                    if pattern.is_empty() || pattern.chars().count() > MAX_PATTERN_LENGTH {
+                        return Err(format!(
+                            "{name}: a pattern is between 1 and {MAX_PATTERN_LENGTH} characters long"
+                        ));
+                    }
+                    RegexBuilder::new(pattern)
+                        .size_limit(PATTERN_SIZE_LIMIT)
+                        .build()
+                        .map_err(|_| {
+                            format!("{name}: \"{pattern}\" is not a valid regular expression")
+                        })
+                })
+                .collect::<Result<Vec<Regex>, String>>()
+        };
+        Ok(Self {
+            include: compile("includePaths", include)?,
+            exclude: compile("excludePaths", exclude)?,
+            max_depth,
+        })
+    }
+
+    /// True when the patterns keep this page.
+    fn admits(&self, page: &Url) -> bool {
+        let path = match page.query() {
+            Some(query) => format!("{}?{query}", page.path()),
+            None => page.path().to_owned(),
+        };
+        let matches = |patterns: &[Regex]| patterns.iter().any(|pattern| pattern.is_match(&path));
+        (self.include.is_empty() || matches(&self.include)) && !matches(&self.exclude)
+    }
+
+    /// True when a page this many links away from the first one is still read.
+    fn reaches(&self, depth: usize) -> bool {
+        self.max_depth.is_none_or(|limit| depth <= limit)
+    }
+}
+
 /// The addresses a site has, as far as its sitemaps and the given page tell.
 #[derive(Debug)]
 pub struct SiteMap {
@@ -46,6 +117,8 @@ pub struct SiteMap {
     pub from_sitemaps: usize,
     pub from_links: usize,
     pub sitemap_files: usize,
+    /// Addresses of the site the patterns left out.
+    pub out_of_scope: usize,
     pub notes: Vec<String>,
 }
 
@@ -56,6 +129,8 @@ pub struct CrawlRequest<'a> {
     pub start: Start,
     /// A page read less than this long ago is taken from the cache; zero reads everything again.
     pub max_age: Duration,
+    /// The page asked for is always read; the scope decides which of its links are followed.
+    pub scope: &'a Scope,
 }
 
 #[derive(Debug)]
@@ -74,6 +149,8 @@ pub struct Crawl {
     pub left_by_robots: usize,
     /// Pages found and not read: the page limit or the time budget was reached first.
     pub not_visited: usize,
+    /// Links to pages of the site that the patterns or the depth left out.
+    pub out_of_scope: usize,
     pub out_of_time: bool,
     pub notes: Vec<String>,
 }
@@ -86,9 +163,11 @@ pub struct Site {
 /// The addresses collected for a map, in the order they were found.
 struct Collected<'a> {
     site: &'a Url,
+    scope: &'a Scope,
     limit: usize,
     urls: Vec<String>,
     seen: HashSet<String>,
+    out_of_scope: HashSet<String>,
 }
 
 impl Collected<'_> {
@@ -97,6 +176,10 @@ impl Collected<'_> {
         let Some(page) = page_of_site(address, self.site) else {
             return false;
         };
+        if !self.scope.admits(&page) {
+            self.out_of_scope.insert(page.into());
+            return false;
+        }
         let page = String::from(page);
         if !self.seen.insert(page.clone()) {
             return false;
@@ -123,7 +206,12 @@ impl Site {
         &self.ladder
     }
 
-    pub async fn map(&self, raw_url: &str, max_urls: usize) -> Result<SiteMap, ReadError> {
+    pub async fn map(
+        &self,
+        raw_url: &str,
+        max_urls: usize,
+        scope: &Scope,
+    ) -> Result<SiteMap, ReadError> {
         let policy = self.ladder.policy();
         let start = parse_url(raw_url, policy)?;
         check_host(&start, policy).await?;
@@ -131,9 +219,11 @@ impl Site {
         let mut notes = Vec::new();
         let mut collected = Collected {
             site: &start,
+            scope,
             limit: max_urls,
             urls: Vec::new(),
             seen: HashSet::new(),
+            out_of_scope: HashSet::new(),
         };
 
         let robots = self.robots(&start).await;
@@ -215,7 +305,9 @@ impl Site {
                 }
             }
             Err(ReadError::Guard(refusal)) => return Err(refusal.into()),
-            Err(error) if collected.seen.is_empty() => return Err(error),
+            Err(error) if collected.seen.is_empty() && collected.out_of_scope.is_empty() => {
+                return Err(error);
+            }
             Err(error) => notes.push(format!("the links of the page were not read: {error}")),
         }
 
@@ -226,6 +318,7 @@ impl Site {
             from_sitemaps,
             from_links,
             sitemap_files,
+            out_of_scope: collected.out_of_scope.len(),
             notes,
         })
     }
@@ -246,9 +339,11 @@ impl Site {
         }
         let robots = self.robots(&start).await;
 
-        let mut queue = VecDeque::from([without_fragment(start.clone())]);
+        // Each page with how many links away from the first one it was found.
+        let mut queue = VecDeque::from([(without_fragment(start.clone()), 0usize)]);
         // Every address ever queued, so that none is queued twice.
-        let mut known: HashSet<String> = queue.iter().map(Url::to_string).collect();
+        let mut known: HashSet<String> = queue.iter().map(|(page, _)| page.to_string()).collect();
+        let mut out_of_scope = 0;
         // Where the pages read actually were, once redirects were followed.
         let mut landed = HashSet::new();
         let mut pages = Vec::new();
@@ -264,17 +359,17 @@ impl Site {
                 break;
             }
             let room = CRAWL_CONCURRENCY.min(request.max_pages - attempted);
-            let batch: Vec<Url> = queue.drain(..room.min(queue.len())).collect();
+            let batch: Vec<(Url, usize)> = queue.drain(..room.min(queue.len())).collect();
             let first_batch = attempted == 0;
             attempted += batch.len();
             let outcomes = join_all(
                 batch
                     .iter()
-                    .map(|page| self.read_page(page, request.start, request.max_age)),
+                    .map(|(page, _)| self.read_page(page, request.start, request.max_age)),
             )
             .await;
 
-            for (page, outcome) in batch.iter().zip(outcomes) {
+            for ((page, depth), outcome) in batch.iter().zip(outcomes) {
                 let read = match outcome {
                     Ok(read) => read,
                     // The page asked for is the whole request: its failure is the answer.
@@ -312,8 +407,10 @@ impl Site {
                     if !known.insert(target.to_string()) {
                         continue;
                     }
-                    if robots.allows(&target) {
-                        queue.push_back(target);
+                    if !request.scope.admits(&target) || !request.scope.reaches(depth + 1) {
+                        out_of_scope += 1;
+                    } else if robots.allows(&target) {
+                        queue.push_back((target, depth + 1));
                     } else {
                         left_by_robots += 1;
                     }
@@ -332,6 +429,7 @@ impl Site {
             failures,
             left_by_robots,
             not_visited: queue.len(),
+            out_of_scope,
             out_of_time,
             notes,
         })
@@ -493,7 +591,86 @@ mod tests {
             max_pages,
             start: Start::Request,
             max_age: Duration::from_secs(600),
+            scope: &WHOLE_SITE,
         }
+    }
+
+    static WHOLE_SITE: Scope = Scope {
+        include: Vec::new(),
+        exclude: Vec::new(),
+        max_depth: None,
+    };
+
+    fn scope(include: &[&str], exclude: &[&str], max_depth: Option<usize>) -> Scope {
+        let owned = |patterns: &[&str]| -> Vec<String> {
+            patterns
+                .iter()
+                .map(|pattern| (*pattern).to_owned())
+                .collect()
+        };
+        Scope::new(&owned(include), &owned(exclude), max_depth).expect("the patterns are valid")
+    }
+
+    #[tokio::test]
+    async fn a_crawl_stays_within_the_depth_and_the_patterns_asked_for() {
+        let origin = test_server::spawn().await;
+        let start = format!("{origin}/site/");
+        let site = loopback_site(None);
+        let crawl_with = async |scope: Scope| {
+            site.crawl(CrawlRequest {
+                scope: &scope,
+                ..request(&start, 20)
+            })
+            .await
+            .expect("the site is crawled")
+        };
+
+        // One link away: the pages the first one links to, not the ones those link to.
+        let near = crawl_with(scope(&[], &[], Some(1))).await;
+        assert_eq!(paths(&near), ["/site/", "/site/a", "/site/b"]);
+        assert_eq!(near.out_of_scope, 2);
+
+        // The page asked for is read whatever the patterns say; its links are filtered.
+        let chosen = crawl_with(scope(&["^/site/(a|c)$"], &[], None)).await;
+        assert_eq!(paths(&chosen), ["/site/", "/site/a", "/site/c"]);
+
+        let without = crawl_with(scope(&[], &["/b$", "/c"], None)).await;
+        assert_eq!(paths(&without), ["/site/", "/site/a"]);
+
+        let alone = crawl_with(scope(&[], &[], Some(0))).await;
+        assert_eq!(paths(&alone), ["/site/"]);
+    }
+
+    #[test]
+    fn patterns_are_looked_for_in_the_path_and_its_query() {
+        let page = |address: &str| Url::parse(address).expect("test address parses");
+        let blog = scope(&["^/blog/", "page=2"], &["/drafts/"], None);
+        assert!(blog.admits(&page("https://example.org/blog/post")));
+        assert!(blog.admits(&page("https://example.org/news?page=2")));
+        assert!(!blog.admits(&page("https://example.org/blog/drafts/post")));
+        assert!(!blog.admits(&page("https://example.org/about")));
+        // The host is not part of what is matched.
+        assert!(!blog.admits(&page("https://blog.example.org/about")));
+        assert!(scope(&[], &[], None).admits(&page("https://example.org/anything")));
+    }
+
+    #[test]
+    fn patterns_that_cannot_be_used_are_refused_with_their_name() {
+        let refused = |include: &[String], exclude: &[String]| {
+            Scope::new(include, exclude, None).expect_err("the patterns are refused")
+        };
+        assert_eq!(
+            refused(&["(".to_owned()], &[]),
+            "includePaths: \"(\" is not a valid regular expression"
+        );
+        assert_eq!(
+            refused(&[], &[String::new()]),
+            "excludePaths: a pattern is between 1 and 200 characters long"
+        );
+        assert_eq!(
+            refused(&vec!["a".to_owned(); MAX_PATTERNS + 1], &[]),
+            "includePaths holds 21 patterns, more than the 20 one call takes"
+        );
     }
 
     fn paths(crawl: &Crawl) -> Vec<&str> {
@@ -631,7 +808,7 @@ mod tests {
         let origin = test_server::spawn().await;
         let start = format!("{origin}/site/");
         let map = loopback_site(None)
-            .map(&start, 200)
+            .map(&start, 200, &WHOLE_SITE)
             .await
             .expect("the site is mapped");
 
@@ -661,7 +838,7 @@ mod tests {
         let origin = test_server::spawn().await;
         let start = format!("{origin}/site/");
         let map = loopback_site(None)
-            .map(&start, 2)
+            .map(&start, 2, &WHOLE_SITE)
             .await
             .expect("the site is mapped");
         assert_eq!(map.urls.len(), 2);
@@ -673,7 +850,7 @@ mod tests {
         let site = Site::new(Arc::new(Ladder::new().expect("the ladder builds")), None);
         for refused in ["http://127.0.0.1:5173/", "http://localhost:5173/"] {
             assert!(matches!(
-                site.map(refused, 10).await,
+                site.map(refused, 10, &WHOLE_SITE).await,
                 Err(ReadError::Guard(_))
             ));
             assert!(matches!(

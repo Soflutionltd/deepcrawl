@@ -22,7 +22,7 @@ use crate::fetch::chrome::{
 use crate::fetch::http::ClientError;
 use crate::fetch::ladder::{Ladder, Reading, Start};
 use crate::proxy::Proxy;
-use crate::site::{CRAWL_BUDGET, Crawl, CrawlRequest, CrawledPage, Site, SiteMap};
+use crate::site::{CRAWL_BUDGET, Crawl, CrawlRequest, CrawledPage, Scope, Site, SiteMap};
 
 const SERVER_NAME: &str = "deepcrawl-mcp";
 const LISTED_LINKS: usize = 50;
@@ -43,6 +43,7 @@ const DATA_OPTIONS: ExtractOptions = ExtractOptions {
     include_images: false,
 };
 const MAX_BATCH_URLS: usize = 20;
+const MAX_CRAWL_DEPTH: usize = 20;
 const MAX_ACTIONS: usize = 20;
 const MAX_TYPED_CHARS: usize = 500;
 const MAX_WAIT_MILLISECONDS: u64 = 10_000;
@@ -91,6 +92,8 @@ width goes from 320 to 2560 pixels and height from 320 to 8000. An image over 5 
 deepcrawl_scrape reads one page: title, description, the engine that read it, markdown, then the images and links found on it.\n\
 deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from its sitemaps, robots.txt and the links of the given page. It reads one page, not the site.\n\
 deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
+Both take includePaths and excludePaths, regular expressions looked for in the path of a page with its query (\"^/docs/\", \"/tag/\", \"page=\\d+\"), and the crawl takes maxDepth, the number of links followed from the first page: \
+narrow a crawl to the part of the site you need instead of raising maxPages. The page asked for is always read; the result says how many links were left out. \
 It leaves alone the pages robots.txt disallows, and stops starting new pages after 90 seconds: the result then says how many are left, \
 and the same call again goes on from there, because pages read in the last hour come from a cache on disk (cacheMinutes: 0 reads everything again).\n\
 deepcrawl_clone is the only tool that writes: it copies a page, and with depth the pages it links to on the same site, into a folder with their CSS, scripts, images and fonts, \
@@ -147,6 +150,14 @@ pub struct MapRequest {
     pub url: String,
     #[schemars(description = "Nombre maximal d'adresses listées (défaut: 200, max: 500)")]
     pub max_urls: Option<usize>,
+    #[schemars(
+        description = "Ne garder que les pages dont le chemin (avec sa query) contient l'une de ces expressions régulières, par exemple \"^/blog/\" (20 au plus)"
+    )]
+    pub include_paths: Option<Vec<String>>,
+    #[schemars(
+        description = "Écarter les pages dont le chemin (avec sa query) contient l'une de ces expressions régulières, par exemple \"/tag/\" (20 au plus)"
+    )]
+    pub exclude_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -170,6 +181,18 @@ pub struct CrawlToolRequest {
         description = "Âge maximal, en minutes, d'une page reprise du cache disque au lieu d'être relue (défaut: 60, max: 1440, 0: tout relire)"
     )]
     pub cache_minutes: Option<u64>,
+    #[schemars(
+        description = "Ne garder que les pages dont le chemin (avec sa query) contient l'une de ces expressions régulières, par exemple \"^/blog/\" (20 au plus)"
+    )]
+    pub include_paths: Option<Vec<String>>,
+    #[schemars(
+        description = "Écarter les pages dont le chemin (avec sa query) contient l'une de ces expressions régulières, par exemple \"/tag/\" (20 au plus)"
+    )]
+    pub exclude_paths: Option<Vec<String>>,
+    #[schemars(
+        description = "Nombre maximal de liens suivis depuis la page de départ: 0 = cette page seule, 1 = elle et les pages qu'elle lie (défaut: sans limite, max: 20)"
+    )]
+    pub max_depth: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -590,7 +613,15 @@ impl Deepcrawl {
                 "Erreur: maxUrls must be between 1 and {MAX_MAP_URLS}"
             ))]);
         }
-        match self.site.map(&request.url, max_urls).await {
+        let scope = match scope_asked(&request.include_paths, &request.exclude_paths, None) {
+            Ok(scope) => scope,
+            Err(refusal) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Erreur: {refusal}"
+                ))]);
+            }
+        };
+        match self.site.map(&request.url, max_urls, &scope).await {
             Ok(map) => CallToolResult::success(vec![ContentBlock::text(render_map(&map))]),
             Err(error) => {
                 CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
@@ -620,9 +651,22 @@ impl Deepcrawl {
         } else {
             None
         };
-        if let Some(refusal) = refusal {
-            return CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {refusal}"))]);
-        }
+        let scope = match refusal {
+            Some(refusal) => Err(refusal),
+            None => scope_asked(
+                &request.include_paths,
+                &request.exclude_paths,
+                request.max_depth,
+            ),
+        };
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err(refusal) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Erreur: {refusal}"
+                ))]);
+            }
+        };
         let crawl = self
             .site
             .crawl(CrawlRequest {
@@ -634,6 +678,7 @@ impl Deepcrawl {
                     Start::Request
                 },
                 max_age: Duration::from_secs(cache_minutes * 60),
+                scope: &scope,
             })
             .await;
         match crawl {
@@ -888,6 +933,22 @@ fn render_visit(reading: &Reading, actions: usize, max_chars: usize) -> String {
     )
 }
 
+/// The pages a crawl or a map is asked to keep, or what is wrong with the request.
+fn scope_asked(
+    include: &Option<Vec<String>>,
+    exclude: &Option<Vec<String>>,
+    max_depth: Option<usize>,
+) -> Result<Scope, String> {
+    if max_depth.is_some_and(|depth| depth > MAX_CRAWL_DEPTH) {
+        return Err(format!("maxDepth must be at most {MAX_CRAWL_DEPTH}"));
+    }
+    Scope::new(
+        include.as_deref().unwrap_or_default(),
+        exclude.as_deref().unwrap_or_default(),
+        max_depth,
+    )
+}
+
 /// The screenshot a request asks for, or why it cannot be taken.
 fn shot_asked(request: &ScreenshotRequest) -> Result<Shot, String> {
     let width = request.width.unwrap_or(DEFAULT_WIDTH);
@@ -1125,6 +1186,12 @@ fn render_map(map: &SiteMap) -> String {
             )
         });
     }
+    if map.out_of_scope > 0 {
+        summary.push(format!(
+            "{} more addresses of the site were left out by includePaths or excludePaths.",
+            map.out_of_scope
+        ));
+    }
     summary.extend(map.notes.iter().map(|note| format!("Note: {note}")));
     [
         format!("# Site map: {}", map.host),
@@ -1152,6 +1219,12 @@ fn render_crawl(crawl: &Crawl, view: CrawlView) -> String {
         summary.push(format!(
             "{} pages left alone: robots.txt asks crawlers not to read them.",
             crawl.left_by_robots
+        ));
+    }
+    if crawl.out_of_scope > 0 {
+        summary.push(format!(
+            "{} links to other pages of the site were not followed: includePaths, excludePaths or maxDepth left them out.",
+            crawl.out_of_scope
         ));
     }
     summary.extend(crawl.notes.iter().map(|note| format!("Note: {note}")));
@@ -1781,6 +1854,7 @@ mod tests {
             from_sitemaps: 4,
             from_links: 1,
             sitemap_files: 2,
+            out_of_scope: 0,
             notes: vec!["https://example.org/news.xml: HTTP 404".to_owned()],
         };
         assert_eq!(
@@ -1796,6 +1870,7 @@ mod tests {
             failures: Vec::new(),
             left_by_robots: 0,
             not_visited: 0,
+            out_of_scope: 0,
             out_of_time: false,
             notes: Vec::new(),
         }
