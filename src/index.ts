@@ -17,9 +17,11 @@ import {
   assertUrlAllowed, assertUrlResolvesAllowed, currentPolicy, fetchGuarded, readSizeLimits, startGuardProxy,
 } from "./net.js";
 import { localPathForUrl, prepareOutputDir, writeInside } from "./files.js";
+import type { Browser } from "playwright";
 import { z } from "zod";
 import * as cheerio from "cheerio";
 import TurndownService from "turndown";
+import { existsSync } from "fs";
 import { join, extname } from "path";
 import { URL } from "url";
 import { homedir } from "os";
@@ -32,19 +34,25 @@ const MAX_PAGES = 100;
 
 // ─── Playwright Detection (optional) ─────────────────────────────────
 
-let playwright: any = null;
+let playwright: typeof import("playwright") | null = null;
+// True when the library and its Chromium are both installed: only then can a page be rendered.
 let playwrightAvailable = false;
 
 async function detectPlaywright(): Promise<void> {
   try {
-    // @ts-ignore - playwright is optional
     playwright = await import("playwright");
-    playwrightAvailable = true;
-    console.error("[deepcrawl] Playwright detected - JS rendering enabled");
+  } catch {
+    console.error("[deepcrawl] Playwright not found - jsRender uses a plain fetch (install playwright and its Chromium for JS rendering)");
+    return;
+  }
+  try {
+    playwrightAvailable = existsSync(playwright.chromium.executablePath());
   } catch {
     playwrightAvailable = false;
-    console.error("[deepcrawl] Playwright not found - using static fetch (install playwright for JS rendering)");
   }
+  console.error(playwrightAvailable
+    ? "[deepcrawl] Playwright and its Chromium found - JS rendering available"
+    : "[deepcrawl] Playwright found but its Chromium is not installed - jsRender uses a plain fetch (run: npx playwright install chromium)");
 }
 
 // ─── Anti-bot: User-Agent rotation ───────────────────────────────────
@@ -114,7 +122,7 @@ async function fetchWithPlaywright(url: string, op: Operation, timeoutMs = DEFAU
   // The browser resolves names and follows redirects on its own: all its traffic goes through the guard proxy.
   // The proxy also counts what the browser downloads against the operation's budget.
   const proxy = await startGuardProxy(policy, op.budget);
-  let browser;
+  let browser: Browser | undefined;
   try {
     browser = await playwright.chromium.launch({ headless: true, proxy: { server: proxy.url, bypass: "<-loopback>" } });
     const context = await browser.newContext({
@@ -124,7 +132,7 @@ async function fetchWithPlaywright(url: string, op: Operation, timeoutMs = DEFAU
       serviceWorkers: "block",
     });
     // Schemes that never reach the proxy (file:, ftp:, chrome:...) are cut here; data: and blob: stay in the page.
-    await context.route("**/*", (route: any) =>
+    await context.route("**/*", (route) =>
       /^(https?|data|blob):/i.test(route.request().url()) ? route.continue() : route.abort("blockedbyclient"),
     );
     const page = await context.newPage();
@@ -832,4 +840,4 @@ await detectPlaywright();
 const transport = attachUpdateNotice(new StdioServerTransport());
 startUpdateCheck("deepcrawl-mcp", SERVER_VERSION, "https://github.com/Soflutionltd/deepcrawl");
 await server.connect(transport);
-console.error(`${SERVER_NAME} v${SERVER_VERSION} running on stdio${playwrightAvailable ? " (JS rendering: ON)" : " (JS rendering: OFF - install playwright for SPA support)"}`);
+console.error(`${SERVER_NAME} v${SERVER_VERSION} running on stdio${playwrightAvailable ? " (JS rendering: ON)" : playwright ? " (JS rendering: OFF - Playwright's Chromium is missing, run: npx playwright install chromium)" : " (JS rendering: OFF - install playwright and its Chromium to render pages)"}`);
