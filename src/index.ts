@@ -14,11 +14,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { attachUpdateNotice, startUpdateCheck } from "./update-notice.js";
 import { ByteBudget, RefusedError, assertUrlAllowed, assertUrlResolvesAllowed, currentPolicy, fetchGuarded, startGuardProxy } from "./net.js";
+import { localPathForUrl, prepareOutputDir, writeInside } from "./files.js";
 import { z } from "zod";
 import * as cheerio from "cheerio";
 import TurndownService from "turndown";
-import { writeFileSync, mkdirSync, existsSync } from "fs";
-import { join, dirname, extname } from "path";
+import { existsSync } from "fs";
+import { join, extname } from "path";
 import { URL } from "url";
 import { homedir } from "os";
 
@@ -278,19 +279,6 @@ interface CloneResult {
   files: string[];
 }
 
-function sanitizeFilename(url: string, base: string): string {
-  try {
-    const u = new URL(url, base);
-    let path = u.pathname;
-    if (path === "/" || path === "") path = "/index.html";
-    if (!extname(path)) path += "/index.html";
-    // Remove leading slash, replace special chars
-    return path.replace(/^\//, "").replace(/[?#&=]/g, "_");
-  } catch {
-    return "asset_" + Math.random().toString(36).slice(2, 8);
-  }
-}
-
 async function clonePage(url: string, outputDir: string, options: { depth?: number; sameOriginOnly?: boolean; jsRender?: boolean } = {}): Promise<CloneResult> {
   const depth = options.depth ?? 0;
   const sameOriginOnly = options.sameOriginOnly ?? true;
@@ -301,8 +289,10 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
   const files: string[] = [];
   let totalBytes = 0;
   
-  mkdirSync(outputDir, { recursive: true });
-  
+  // Checked before any request; created, with its marker, once the first page has answered.
+  prepareOutputDir(outputDir, { create: false });
+  let root: string | null = null;
+
   // Queue of pages to process: [url, currentDepth]
   const queue: [string, number][] = [[url, 0]];
   
@@ -318,6 +308,7 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
       if (pageUrl === url) throw error;
       continue;
     }
+    root ??= prepareOutputDir(outputDir, { create: true });
     
     const $ = cheerio.load(page.html);
     
@@ -381,13 +372,10 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
       if (assetUrls.has(asset.url)) continue;
       assetUrls.add(asset.url);
       
-      const localPath = sanitizeFilename(asset.url, page.finalUrl);
-      const fullPath = join(outputDir, localPath);
-      
       try {
         const data = await fetchBinary(asset.url);
-        mkdirSync(dirname(fullPath), { recursive: true });
-        writeFileSync(fullPath, data);
+        const localPath = localPathForUrl(asset.url);
+        writeInside(root, localPath, data);
         totalBytes += data.length;
         files.push(localPath);
 
@@ -397,11 +385,9 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
     }
     
     // Save HTML
-    const pagePath = sanitizeFilename(pageUrl, url);
-    const pageFullPath = join(outputDir, pagePath);
-    mkdirSync(dirname(pageFullPath), { recursive: true });
+    const pagePath = localPathForUrl(pageUrl);
     const finalHtml = $.html();
-    writeFileSync(pageFullPath, finalHtml);
+    writeInside(root, pagePath, finalHtml);
     totalBytes += Buffer.byteLength(finalHtml);
     files.push(pagePath);
     
@@ -421,7 +407,7 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
   }
   
   const sizeMb = (totalBytes / 1024 / 1024).toFixed(2);
-  return { outputDir, pagesCloned: visited.size, assetsDownloaded: assetUrls.size, totalSize: `${sizeMb} MB`, files };
+  return { outputDir: root ?? outputDir, pagesCloned: visited.size, assetsDownloaded: assetUrls.size, totalSize: `${sizeMb} MB`, files };
 }
 
 
@@ -560,7 +546,7 @@ async function mapSite(url: string, options: { maxUrls?: number } = {}): Promise
 
 // ─── CSS Asset Extraction from stylesheets ───────────────────────────
 
-async function downloadCssAssets(cssUrl: string, cssContent: string, outputDir: string): Promise<number> {
+async function downloadCssAssets(cssUrl: string, cssContent: string, root: string): Promise<number> {
   let count = 0;
   // Find url() references in CSS (fonts, images, etc.)
   const urlMatches = cssContent.match(/url\(['"]?([^'")\s]+)['"]?\)/g) || [];
@@ -569,12 +555,10 @@ async function downloadCssAssets(cssUrl: string, cssContent: string, outputDir: 
     if (assetPath.startsWith("data:")) continue; // Skip data URIs
     try {
       const assetUrl = new URL(assetPath, cssUrl).href;
-      const localPath = sanitizeFilename(assetUrl, cssUrl);
-      const fullPath = join(outputDir, localPath);
-      if (!existsSync(fullPath)) {
+      const localPath = localPathForUrl(assetUrl);
+      if (!existsSync(join(root, localPath))) {
         const data = await fetchBinary(assetUrl);
-        mkdirSync(dirname(fullPath), { recursive: true });
-        writeFileSync(fullPath, data);
+        writeInside(root, localPath, data);
         count++;
       }
     } catch {}
@@ -643,7 +627,7 @@ server.tool(
   async ({ url, outputDir, depth, jsRender }) => {
     try {
       const baseUrl = new URL(url);
-      const dir = outputDir || join(homedir(), "deepcrawl-clones", baseUrl.hostname.replace(/\./g, "_"));
+      const dir = outputDir || join(homedir(), "deepcrawl-clones", baseUrl.hostname.replace(/[^a-zA-Z0-9-]/g, "_"));
       const result = await clonePage(url, dir, { depth: depth ?? 0, sameOriginOnly: true, jsRender: jsRender ?? false });
       
       const lines = [
