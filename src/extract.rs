@@ -66,12 +66,6 @@ pub fn extract(
     // Relative addresses are made absolute in the document itself, so the markdown,
     // the link list and the image list all agree.
     let links = absolutize(&document, "a[href]", "href", page_url);
-    // Icon-only links have no text left once their SVG is gone: they stay in the link list only.
-    for anchor in document.select("a[href]:not(:has(img))").nodes() {
-        if anchor.text().trim().is_empty() {
-            anchor.remove_from_parent();
-        }
-    }
     let mut images = absolutize(&document, "img[src]", "src", page_url);
     for lazy in document.select("img[data-src]").nodes() {
         if lazy.has_attr("src") {
@@ -83,6 +77,28 @@ pub fn extract(
         {
             lazy.set_attr("src", &resolved);
             images.push(resolved);
+        }
+    }
+    // An address this long is a signed token, an avatar for instance: it stays in the
+    // image list and is kept out of the text, where it would outweigh the sentence around it.
+    for image in document.select("img[src]").nodes() {
+        if image
+            .attr("src")
+            .is_some_and(|address| address.len() > MAX_IMAGE_ADDRESS_IN_TEXT)
+        {
+            image.remove_from_parent();
+        }
+    }
+    // Icon-only links have no text left once their SVG is gone: they stay in the link list only.
+    for anchor in document.select("a[href]:not(:has(img))").nodes() {
+        if anchor.text().trim().is_empty() {
+            anchor.remove_from_parent();
+        }
+    }
+    // Same for buttons: a close cross or an arrow is a control of the page, not its text.
+    for button in document.select("button").nodes() {
+        if !button.text().chars().any(char::is_alphanumeric) {
+            button.remove_from_parent();
         }
     }
 
@@ -135,6 +151,9 @@ fn main_content(html: &str, page_url: &Url) -> Option<String> {
     (!content.trim().is_empty()).then_some(content)
 }
 
+/// Images whose address is longer than this are left out of the markdown.
+const MAX_IMAGE_ADDRESS_IN_TEXT: usize = 300;
+
 /// An article this long is trusted as the content of its page.
 const TRUSTED_ARTICLE_LENGTH: usize = 2000;
 /// A shorter one must be at least this share of the page, as one part in N.
@@ -159,6 +178,8 @@ fn to_markdown(html: &str, drop_navigation: bool) -> Result<String, ExtractError
         bullets: "-".to_owned(),
         // Title and description are reported once, by the caller, not as a front matter block.
         extract_metadata: false,
+        // Cells padded to line up cost characters and tell a reader of markdown nothing.
+        compact_tables: true,
         ..Default::default()
     };
     options.preprocessing.enabled = true;
@@ -433,6 +454,54 @@ mod tests {
             );
         }
         assert!(extracted.images.is_empty(), "{:?}", extracted.images);
+    }
+
+    #[test]
+    fn tables_are_written_without_padding() {
+        let html = "<html><body><table><tr><th>Label</th><th>Processor</th></tr>\
+<tr><td>a-very-long-label-of-a-machine</td><td>4</td></tr><tr><td>b</td><td>2</td></tr></table></body></html>";
+        let extracted = extract(html, &page_url(), everything()).expect("the table converts");
+        assert!(
+            extracted.markdown.contains("| b | 2 |"),
+            "{}",
+            extracted.markdown
+        );
+        assert!(!extracted.markdown.contains("  "), "{}", extracted.markdown);
+    }
+
+    #[test]
+    fn controls_and_signed_image_addresses_stay_out_of_the_text() {
+        let avatar = format!("https://example.org/avatar/{}", "t".repeat(400));
+        let html = format!(
+            "<html><body><h1>Package</h1><button>×</button><button>Install now</button>\
+<p>Kept by <a href=\"/~someone\"><img src=\"{avatar}\" alt=\"someone\"></a> and \
+<img src=\"/logo.png\" alt=\"logo\">.</p></body></html>"
+        );
+        let extracted = extract(&html, &page_url(), everything()).expect("the page converts");
+        assert!(!extracted.markdown.contains('×'), "{}", extracted.markdown);
+        assert!(
+            extracted.markdown.contains("Install now"),
+            "{}",
+            extracted.markdown
+        );
+        assert!(
+            !extracted.markdown.contains("tttt"),
+            "{}",
+            extracted.markdown
+        );
+        assert!(
+            extracted.markdown.contains("logo.png"),
+            "{}",
+            extracted.markdown
+        );
+        assert!(extracted.images.contains(&avatar), "{:?}", extracted.images);
+        assert!(
+            extracted
+                .links
+                .contains(&"https://example.org/~someone".to_owned()),
+            "{:?}",
+            extracted.links
+        );
     }
 
     #[test]
