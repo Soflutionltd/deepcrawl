@@ -42,7 +42,8 @@ const INSTRUCTIONS: &str = "deepcrawl reads public web pages without an API key 
 It sends no cookies and fills no forms, so it cannot read pages behind a login; use a browser tool for those.\n\
 Usual order: deepcrawl_scrape for one page; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
 deepcrawl_screenshot returns an image of the page as the Chrome installed on this machine displays it (1366 x 900 by default, or the whole page with fullPage, cut at 8000 pixels of height): \
-use it for what a page looks like (layout, design, charts), and deepcrawl_scrape for what it says. It needs Chrome and takes a few seconds.\n\
+use it for what a page looks like (layout, design, charts), and deepcrawl_scrape for what it says. It needs Chrome and takes a few seconds. \
+width goes from 320 to 2560 pixels and height from 320 to 8000. An image over 5 MB once encoded is refused with what to ask for instead (format: \"jpeg\", a smaller width, or the window only).\n\
 deepcrawl_scrape reads one page: title, description, the engine that read it, markdown, then the images and links found on it.\n\
 deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from its sitemaps, robots.txt and the links of the given page. It reads one page, not the site.\n\
 deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
@@ -54,7 +55,8 @@ and whether they may copy that site. It stops after 150 seconds; the same call a
 Engines, tried in this order, each only when the one before failed or returned an empty, very short or anti-bot page: \
 http (one request, no JavaScript), moli (headless engine that runs JavaScript), chrome (the Chrome installed on this machine, headless, one page at a time). \
 jsRender: true skips http; use it when a page came back without the part you need, not by default.\n\
-A PDF at the address is read as text by the plain request, with a \"## Page n\" section per page; a scanned PDF has no text and comes back as an error. jsRender does not apply to PDFs.\n\
+A PDF at the address is read as text by the plain request, with a \"## Page n\" section per page; a scanned PDF has no text, and a PDF over 50 MB or one that needs a password is not read: each comes back as an error. \
+jsRender: true skips the plain request, so a PDF is then not read as text: leave it off for PDFs.\n\
 A result with a \"Warning:\" line under its engine is a short page no engine could confirm, often an error page, a consent screen or an empty JavaScript shell: \
 tell the user the page was not really read instead of answering from it.\n\
 At most maxChars characters of markdown come back per call (60000 by default); a longer page ends with the offset to pass to read the rest.\n\
