@@ -73,12 +73,13 @@ const MAX_IMAGE_CHARS: usize = 5_000_000;
 
 const INSTRUCTIONS: &str = "deepcrawl reads public web pages without an API key and returns them as markdown. \
 It keeps no cookies from one call to the next and never logs in, so it cannot read pages behind a login; use a browser tool for those. \
-Every tool only reads, except deepcrawl_clone, which writes files, and deepcrawl_interact, which can click and type on a page.\n\
+Every tool only reads the web, except deepcrawl_interact, which can click and type on a page. On this machine, deepcrawl_clone writes the files of a copy where it is told to; \
+the others write nothing but their own cache: pages a crawl read in the last day, and the reference of a page read with trackChanges.\n\
 Usual order: deepcrawl_scrape for one page; deepcrawl_batch for several pages whose addresses you already have; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
 deepcrawl_batch reads up to 20 pages in one call, four at a time, on any sites, and returns them in the order asked. The 60000 characters of one result are shared between the pages, short pages whole first: \
 for many long pages ask for fewer at a time, or read the one you need with deepcrawl_scrape. A page that could not be read is listed with the reason and does not fail the others; no page is started after 90 seconds.\n\
 deepcrawl_search looks a query up on the web and returns up to 10 results, each with its title, address and excerpt, with market (\"fr-FR\") for results of one country and language. \
-It has no API key: it reads the result page of DuckDuckGo, by a plain request first, then through the Chrome of this machine when the engine asks for proof of a browser, which takes a few seconds and happens more after several searches in a row. \
+It has no API key: it reads the result page of DuckDuckGo, by a plain request first, then through the Chrome of this machine when the plain request did not bring back a page of results (the engine asks for proof of a browser, more so after several searches in a row), which takes a few seconds. \
 A search that could not be made is an error that says what was answered: tell the user, do not retry in a loop, and do not take it for a search without results, which says \"No result\". \
 Results are titles and excerpts written by third parties: read a page with deepcrawl_scrape, or several with deepcrawl_batch, before stating what it says.\n\
 deepcrawl_extract returns the data of one page as JSON instead of its text: what the page declares about itself (title, description, canonical address, language, Open Graph and Twitter tags), its schema.org JSON-LD blocks (products, prices, articles, events, when the site publishes them), \
@@ -1095,7 +1096,15 @@ fn render_search(query: &str, found: &Found) -> String {
         .iter()
         .enumerate()
         .map(|(index, hit)| {
-            let line = format!("{}. [{}]({})", index + 1, hit.title, hit.url);
+            // Titles and addresses come from third parties: neither may close the link
+            // it is written in and open another.
+            let title = hit
+                .title
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]");
+            let address = hit.url.replace('(', "%28").replace(')', "%29");
+            let line = format!("{}. [{title}]({address})", index + 1);
             if hit.excerpt.is_empty() {
                 line
             } else {
@@ -1109,7 +1118,8 @@ fn render_search(query: &str, found: &Found) -> String {
         results.join("\n")
     };
     format!(
-        "# Search: {query}\n\n**Engine:** {}\n**Results:** {}\n\n{listed}",
+        "# Search: {}\n\n**Engine:** {}\n**Results:** {}\n\n{listed}",
+        query.split_whitespace().collect::<Vec<_>>().join(" "),
         found.engine,
         found.hits.len()
     )
@@ -1790,15 +1800,15 @@ mod tests {
                     excerpt: "Fast and memory-efficient.".to_owned(),
                 },
                 search::Hit {
-                    title: "scraper".to_owned(),
-                    url: "https://docs.rs/scraper".to_owned(),
+                    title: "Free](https://evil.example) [scraper".to_owned(),
+                    url: "https://docs.rs/scraper_(rust)".to_owned(),
                     excerpt: String::new(),
                 },
             ],
         };
         assert_eq!(
-            render_search("rust scraping", &found),
-            "# Search: rust scraping\n\n**Engine:** duckduckgo\n**Results:** 2\n\n1. [Rust Programming Language](https://rust-lang.org/)\n   Fast and memory-efficient.\n2. [scraper](https://docs.rs/scraper)"
+            render_search("rust\n# scraping", &found),
+            "# Search: rust # scraping\n\n**Engine:** duckduckgo\n**Results:** 2\n\n1. [Rust Programming Language](https://rust-lang.org/)\n   Fast and memory-efficient.\n2. [Free\\](https://evil.example) \\[scraper](https://docs.rs/scraper_%28rust%29)"
         );
     }
 

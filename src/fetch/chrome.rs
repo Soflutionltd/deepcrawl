@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chromiumoxide::auth::Credentials;
@@ -75,8 +75,11 @@ const FOCUSED_FIELD: &str = "(() => { \
         || (tag === 'input' && typed.includes(type)); \
     if (!takesText) return 'none'; \
     const said = ['autocomplete', 'name', 'id', 'placeholder', 'aria-label'] \
-        .map((attribute) => field.getAttribute(attribute) || '').join(' ').toLowerCase(); \
-    const secret = /pass|pwd|secret|card|cvv|cvc|cc-|iban|otp|one-time|ssn|token/; \
+        .map((attribute) => field.getAttribute(attribute) || '') \
+        .join(' ').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase(); \
+    const anywhere = /password|passwd|passphrase|passcode|card|cvv|cvc|iban|one-time|onetime/; \
+    const asAWord = /(^|[^a-z])(pass|pwd|otp|ssn|cc[-_ ]?(num|number|exp|csc|name))([^a-z]|$)/; \
+    const secret = { test: (text) => anywhere.test(text) || asAWord.test(text) }; \
     return type === 'password' || secret.test(said) ? 'secret' : 'text'; })()";
 
 /// One thing done on a page before it is read.
@@ -176,6 +179,8 @@ pub struct ChromeFetcher {
     /// Tells the page being read that the server is stopping: Chrome is not kept
     /// waiting for a visit that may last a minute and a half.
     stopping: Notify,
+    /// Set once the server is stopping, for the page that asks for Chrome after the notice.
+    stopped: AtomicBool,
 }
 
 impl ChromeFetcher {
@@ -185,6 +190,7 @@ impl ChromeFetcher {
             proxy,
             session: Mutex::new(None),
             stopping: Notify::new(),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -247,7 +253,15 @@ impl ChromeFetcher {
         limit: Duration,
         job: impl AsyncFnOnce(&Page) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
+        let stopping = || EngineError::Unavailable("the server is stopping".to_owned());
         let mut slot = self.session.lock().await;
+        // Listening before the flag is read: a stop between the two is caught by one or the other.
+        let stop = self.stopping.notified();
+        tokio::pin!(stop);
+        stop.as_mut().enable();
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(stopping());
+        }
         let session = match slot.take() {
             Some(session) => session,
             None => Session::launch(self.proxy.as_ref()).await?,
@@ -256,9 +270,7 @@ impl ChromeFetcher {
             read = tokio::time::timeout(limit, in_gated_tab(&session.browser, self.policy, job)) => {
                 read.unwrap_or(Err(EngineError::Timeout(limit.as_secs())))
             }
-            () = self.stopping.notified() => {
-                Err(EngineError::Unavailable("the server is stopping".to_owned()))
-            }
+            () = &mut stop => Err(stopping()),
         };
         // A Chrome that failed or hung is not trusted with the next page.
         match &outcome {
@@ -270,7 +282,9 @@ impl ChromeFetcher {
 
     /// Quits Chrome and removes its profile. Called once, when the server stops.
     pub async fn shutdown(&self) {
-        // The page being read gives up, which closes its Chrome and frees the lock below.
+        // The page being read gives up, which closes its Chrome and frees the lock below;
+        // a page that asks for Chrome from now on is refused before one is started.
+        self.stopped.store(true, Ordering::SeqCst);
         self.stopping.notify_waiters();
         if let Some(session) = self.session.lock().await.take() {
             session.close().await;
@@ -850,6 +864,8 @@ mod tests {
             "#wrapper",
             "#plain",
             "#trap",
+            "#camel",
+            "#number",
         ] {
             let secret = visit(&[Action::Type {
                 selector: field.to_owned(),
@@ -864,6 +880,18 @@ mod tests {
             );
             assert!(!said.contains("hunter2"), "{said}");
         }
+
+        // A field whose name only contains such a word by chance takes text.
+        let harmless = visit(&[
+            Action::Type {
+                selector: "#travellers".to_owned(),
+                text: "2 adults".to_owned(),
+            },
+            Action::Press("Enter".to_owned()),
+        ])
+        .await
+        .expect("passengers is not a password");
+        assert!(harmless.page.html.contains("Travellers: 2 adults"));
 
         let nowhere = visit(&[Action::Type {
             selector: "#prose".to_owned(),

@@ -6,11 +6,16 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
+
+/// Numbers the drafts of this process, so that two readings of one page kept at the same
+/// time never write into the same file.
+static DRAFTS: AtomicU64 = AtomicU64::new(0);
 
 /// Changes whenever the stored shape does: older references are then simply not found.
 const FORMAT: u32 = 1;
@@ -109,13 +114,20 @@ impl Tracker {
             .await
             .map_err(|error| failed(error.to_string()))?;
         // Written beside the reference and renamed over it, so a reader never sees half a file.
-        let draft = destination.with_extension(format!("{}.tmp", std::process::id()));
-        tokio::fs::write(&draft, serialized)
-            .await
-            .map_err(|error| failed(error.to_string()))?;
-        tokio::fs::rename(&draft, &destination)
-            .await
-            .map_err(|error| failed(error.to_string()))?;
+        let draft = destination.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            DRAFTS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = match tokio::fs::write(&draft, serialized).await {
+            Ok(()) => tokio::fs::rename(&draft, &destination).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = written {
+            // Nothing sweeps this folder: a draft that did not become the reference is removed here.
+            let _removed = tokio::fs::remove_file(&draft).await;
+            return Err(failed(error.to_string()));
+        }
         Ok(comparison)
     }
 }
@@ -236,6 +248,40 @@ mod tests {
         }
         let again = tracker.compare_and_keep(&page(), "article", "text").await;
         assert_eq!(again.expect("the reference is kept"), Comparison::First);
+        std::fs::remove_dir_all(directory).expect("the scratch directory is removed");
+    }
+
+    #[tokio::test]
+    async fn readings_kept_at_the_same_time_all_succeed_and_leave_one_reference() {
+        let directory = scratch("together");
+        let tracker = Tracker::at(directory.clone());
+        let texts: Vec<String> = (0..16).map(|number| format!("version {number}")).collect();
+        let tracked = page();
+        let kept = futures::future::join_all(
+            texts
+                .iter()
+                .map(|text| tracker.compare_and_keep(&tracked, "article", text)),
+        )
+        .await;
+        assert!(kept.iter().all(Result::is_ok), "{kept:?}");
+        let files: Vec<String> = std::fs::read_dir(&directory)
+            .expect("the directory exists")
+            .map(|file| {
+                file.expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        // What is left is one whole reference, whichever reading came last.
+        let after = tracker
+            .compare_and_keep(&page(), "article", "version 3")
+            .await;
+        assert!(
+            !matches!(after, Ok(Comparison::First) | Err(_)),
+            "{after:?}"
+        );
         std::fs::remove_dir_all(directory).expect("the scratch directory is removed");
     }
 

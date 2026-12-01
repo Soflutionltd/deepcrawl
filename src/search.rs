@@ -133,8 +133,14 @@ fn read_duckduckgo(html: &str) -> Result<Vec<Hit>, String> {
     {
         return Err("asked to prove the request does not come from a program".to_owned());
     }
-    if hits.is_empty() && document.select(".no-results, .result").is_empty() {
-        return Err("the page is not a list of results".to_owned());
+    // An empty search is only believed when the page says so: a page of results none of
+    // which could be read means the page changed, not that nothing was found.
+    if hits.is_empty() && document.select(".no-results").is_empty() {
+        return Err(if document.select(".result").is_empty() {
+            "the page is not a list of results".to_owned()
+        } else {
+            "the page lists results, but none could be read".to_owned()
+        });
     }
     Ok(unique(hits))
 }
@@ -225,6 +231,12 @@ mod tests {
         assert_eq!(
             read_duckduckgo("<html><body><p>Sign in</p></body></html>"),
             Err("the page is not a list of results".to_owned())
+        );
+        assert_eq!(
+            read_duckduckgo(
+                r#"<html><body><div class="result web-result"><a class="renamed" href="https://example.org/">A result</a></div></body></html>"#
+            ),
+            Err("the page lists results, but none could be read".to_owned())
         );
         // A real page of results that has none is an empty search.
         assert_eq!(
