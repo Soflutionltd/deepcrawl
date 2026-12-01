@@ -233,13 +233,14 @@ async fn capture_page(
     let final_url = open(page, url, policy).await?;
 
     let (height, cut_from) = if shot.full_page {
-        let metrics = page.layout_metrics().await.map_err(failed)?;
-        let page_height = metrics.css_content_size.height.ceil().max(1.0) as u32;
-        let height = page_height.min(MAX_SHOT_HEIGHT);
+        let height = page_height(page).await?.min(MAX_SHOT_HEIGHT);
         // A window as tall as the image: what the page only loads once in view gets loaded.
         resize(page, shot.width, height).await?;
         settle(page).await;
-        (height, (page_height > height).then_some(page_height))
+        // Measured again: sections sized after the window grew with it, and what was
+        // loaded in passing made the page longer.
+        let grown = page_height(page).await?;
+        (height, (grown > height).then_some(grown))
     } else {
         (shot.height, None)
     };
@@ -272,6 +273,12 @@ async fn capture_page(
         height,
         cut_from,
     })
+}
+
+/// Height of the whole page, in the pixels of its layout.
+async fn page_height(page: &Page) -> Result<u32, EngineError> {
+    let metrics = page.layout_metrics().await.map_err(failed)?;
+    Ok(metrics.css_content_size.height.ceil().max(1.0) as u32)
 }
 
 async fn resize(page: &Page, width: u32, height: u32) -> Result<(), EngineError> {
