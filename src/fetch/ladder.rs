@@ -11,6 +11,7 @@ use super::{Engine, EngineError};
 use crate::extract::{ExtractOptions, Extracted, extract};
 use crate::guard::{AddressPolicy, GuardError, check_host, parse_url};
 use crate::pdf::{PdfError, PdfReader};
+use crate::proxy::Proxy;
 
 /// Below this many characters of markdown, a page may be a JavaScript shell: the next engine is asked.
 const THIN_LIMIT: usize = 500;
@@ -219,16 +220,19 @@ pub struct Ladder {
 }
 
 impl Ladder {
+    #[cfg(test)]
     pub fn new() -> Result<Self, ClientError> {
-        Self::with_policy(AddressPolicy::PublicOnly)
+        Self::with_proxy(None)
     }
 
-    pub fn with_policy(policy: AddressPolicy) -> Result<Self, ClientError> {
+    /// The ladder of the server: public addresses only, through the proxy when there is one.
+    pub fn with_proxy(proxy: Option<Proxy>) -> Result<Self, ClientError> {
+        let policy = AddressPolicy::PublicOnly;
         Ok(Self {
             policy,
-            http: HttpFetcher::new(policy)?,
-            moli: MoliFetcher::embedded(policy),
-            chrome: Some(ChromeFetcher::new(policy)),
+            http: HttpFetcher::with_proxy(policy, proxy.as_ref())?,
+            moli: MoliFetcher::embedded(policy, proxy.clone()),
+            chrome: Some(ChromeFetcher::new(policy, proxy)),
             pdf: PdfReader::embedded(),
         })
     }

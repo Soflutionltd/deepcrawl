@@ -24,9 +24,16 @@ pub struct ToolAnswer {
 }
 
 impl Client {
-    /// Starts the server and completes the MCP handshake.
+    /// Starts the server, without a proxy whatever the machine running the tests has set.
     pub fn start() -> Self {
-        let mut process = Command::new(SERVER)
+        let mut server = Command::new(SERVER);
+        server.env_remove("DEEPCRAWL_PROXY");
+        Self::launch(server)
+    }
+
+    /// Starts the server as the command describes it and completes the MCP handshake.
+    pub fn launch(mut server: Command) -> Self {
+        let mut process = server
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

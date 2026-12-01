@@ -12,6 +12,7 @@ mod fetch;
 mod guard;
 mod mcp;
 mod pdf;
+mod proxy;
 mod robots;
 mod site;
 mod sitemap;
@@ -42,7 +43,10 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-    let server = mcp::Deepcrawl::new()?;
+    // A proxy that cannot be used stops the server here, with the reason: reading
+    // without it would send requests from an address the user meant to keep out of them.
+    let proxy = proxy::Proxy::from_environment(guard::AddressPolicy::PublicOnly).await?;
+    let server = mcp::Deepcrawl::new(proxy)?;
     let service = server.clone().serve(rmcp::transport::stdio()).await?;
     let stopped = service.waiting().await;
     // Whatever ended the session, the Chrome it may have started must not outlive it.

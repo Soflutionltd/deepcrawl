@@ -10,8 +10,9 @@ use spider::{Client, ClientBuilder};
 use url::Url;
 
 use super::{Engine, EngineError, FetchedPage};
-use crate::guard::{AddressPolicy, GuardError, GuardedResolver, check_url};
+use crate::guard::{AddressPolicy, GuardError, GuardedResolver, check_host, check_url};
 use crate::pdf::looks_like_pdf;
+use crate::proxy::Proxy;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,10 +38,17 @@ pub enum Fetched {
 pub struct HttpFetcher {
     client: Client,
     policy: AddressPolicy,
+    /// True when requests go through a proxy, which then resolves the host names.
+    proxied: bool,
 }
 
 impl HttpFetcher {
+    #[cfg(test)]
     pub fn new(policy: AddressPolicy) -> Result<Self, ClientError> {
+        Self::with_proxy(policy, None)
+    }
+
+    pub fn with_proxy(policy: AddressPolicy, proxy: Option<&Proxy>) -> Result<Self, ClientError> {
         let mut headers = HeaderMap::new();
         headers.insert(
             ACCEPT,
@@ -63,19 +71,36 @@ impl HttpFetcher {
             }
         });
 
-        let client = ClientBuilder::new()
+        let builder = ClientBuilder::new()
             .user_agent(USER_AGENT)
             .default_headers(headers)
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
             .redirect(redirects)
-            .dns_resolver(Arc::new(GuardedResolver::new(policy)))
-            // A proxy would resolve host names itself and bypass the resolver above.
-            .no_proxy()
+            // With a proxy, this resolves the proxy's own name, and keeps refusing it
+            // should that name ever point at a private address.
+            .dns_resolver(Arc::new(GuardedResolver::new(policy)));
+        let builder = match proxy {
+            Some(proxy) => builder.proxy(
+                spider::reqwest::Proxy::all(proxy.url_with_credentials())
+                    // The reason is not repeated: it may quote the URL and its password.
+                    .map_err(|_| {
+                        ClientError("the proxy was refused by the HTTP client".to_owned())
+                    })?,
+            ),
+            // A proxy found in the system settings would resolve host names itself and
+            // bypass the resolver above: only the one the user named here is used.
+            None => builder.no_proxy(),
+        };
+        let client = builder
             .build()
             .map_err(|error| ClientError(error.to_string()))?;
 
-        Ok(Self { client, policy })
+        Ok(Self {
+            client,
+            policy,
+            proxied: proxy.is_some(),
+        })
     }
 
     /// Fetches a page. A PDF at that address is an error here: see [`HttpFetcher::fetch_any`].
@@ -98,6 +123,11 @@ impl HttpFetcher {
             Url::parse(page.get_url_final())
                 .map_err(|_| GuardError::Invalid(page.get_url_final().to_owned()))
         };
+        // Without a proxy the resolver saw every name on the way. Behind one it saw none:
+        // where the redirects ended is at least checked against what this machine resolves.
+        if self.proxied {
+            check_host(&final_url()?, self.policy).await?;
+        }
         if let Some(bytes) = page.get_bytes().filter(|bytes| looks_like_pdf(bytes))
             && page.status_code.is_success()
         {
@@ -209,6 +239,55 @@ pub(crate) mod test_server {
             .write_all(text.as_bytes())
             .expect("writing to memory succeeds");
         encoder.finish().expect("the stream closes")
+    }
+
+    /// A proxy that asks for `buyer` / `s3cret` and answers every address itself,
+    /// naming the address it was asked for. Returns its own address.
+    pub async fn spawn_proxy() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a local port is free");
+        let address = listener.local_addr().expect("the listener has an address");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let target = text.split_whitespace().nth(1).unwrap_or_default();
+                    let authorized = text.lines().filter_map(|line| line.split_once(':')).any(
+                        |(name, value)| {
+                            name.eq_ignore_ascii_case("proxy-authorization")
+                                && value.trim() == "Basic YnV5ZXI6czNjcmV0"
+                        },
+                    );
+                    let reply = if authorized {
+                        response(
+                            "200 OK",
+                            "",
+                            &format!(
+                                "<html><body><p>Through the proxy: {target}</p></body></html>"
+                            ),
+                        )
+                    } else {
+                        response(
+                            "407 Proxy Authentication Required",
+                            "Proxy-Authenticate: Basic realm=\"test\"\r\n",
+                            "<html><body>Proxy authentication required</body></html>",
+                        )
+                    };
+                    // The client may hang up first; the test asserts on what it received.
+                    let _sent = stream.write_all(&reply).await;
+                });
+            }
+        });
+        format!("{address}")
     }
 
     /// The small site under `/site/`, with its robots.txt and its sitemaps.
@@ -347,6 +426,40 @@ mod tests {
 
     fn address(origin: &str, path: &str) -> Url {
         Url::parse(&format!("{origin}{path}")).expect("test address parses")
+    }
+
+    #[tokio::test]
+    async fn with_a_proxy_every_request_goes_through_it_with_its_credentials() {
+        let policy = AddressPolicy::PublicAndLoopback;
+        let proxy_address = test_server::spawn_proxy().await;
+        // A name that resolves nowhere: only the proxy can have answered for it.
+        let page_url = Url::parse("http://shop.invalid/keyboards").expect("test address parses");
+
+        let proxy = Proxy::parse(&format!("http://buyer:s3cret@{proxy_address}"), policy)
+            .await
+            .expect("the tests may use a local proxy");
+        let fetcher = HttpFetcher::with_proxy(policy, Some(&proxy)).expect("the client builds");
+        let page = fetcher.fetch(&page_url).await.expect("the proxy answers");
+        assert!(
+            page.html
+                .contains("Through the proxy: http://shop.invalid/keyboards"),
+            "{}",
+            page.html
+        );
+
+        let wrong = Proxy::parse(&format!("http://buyer:wrong@{proxy_address}"), policy)
+            .await
+            .expect("the tests may use a local proxy");
+        let refused = HttpFetcher::with_proxy(policy, Some(&wrong))
+            .expect("the client builds")
+            .fetch(&page_url)
+            .await
+            .expect_err("the proxy refuses these credentials");
+        assert!(matches!(refused, EngineError::Status(407)), "got {refused}");
+
+        // Without the proxy, the same address reaches nothing.
+        let direct = HttpFetcher::new(policy).expect("the client builds");
+        assert!(direct.fetch(&page_url).await.is_err());
     }
 
     #[tokio::test]

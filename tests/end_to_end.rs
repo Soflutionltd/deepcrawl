@@ -85,6 +85,43 @@ fn every_tool_refuses_an_address_of_this_machine() {
 }
 
 #[test]
+fn a_proxy_on_this_machine_stops_the_server_with_the_reason() {
+    for (proxy, said) in [
+        (
+            "http://buyer:hunter2@127.0.0.1:8080",
+            "DEEPCRAWL_PROXY points at 127.0.0.1, a local or private address",
+        ),
+        (
+            "socks5://buyer:hunter2@1.1.1.1:1080",
+            "only http and https proxies are supported",
+        ),
+        ("buyer hunter2", "DEEPCRAWL_PROXY is not a URL"),
+    ] {
+        let run = Command::new(SERVER)
+            .env("DEEPCRAWL_PROXY", proxy)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the server starts");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success(), "{proxy} was accepted");
+        assert!(stderr.contains(said), "{proxy}: {stderr}");
+        assert!(
+            !stderr.contains("hunter2"),
+            "the password was printed: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_proxy_variable_is_no_proxy() {
+    let mut server = Command::new(SERVER);
+    server.env("DEEPCRAWL_PROXY", "  ");
+    let mut client = Client::launch(server);
+    let listed = client.request("tools/list", json!({}));
+    assert!(listed["result"]["tools"].is_array(), "{listed}");
+}
+
+#[test]
 fn a_clone_needs_an_absolute_folder() {
     let mut client = Client::start();
     let answer = client.call(

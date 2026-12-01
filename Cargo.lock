@@ -1504,6 +1504,7 @@ dependencies = [
  "html-to-markdown-rs",
  "moli",
  "pdf-extract",
+ "percent-encoding",
  "quick-xml",
  "regex",
  "rmcp",

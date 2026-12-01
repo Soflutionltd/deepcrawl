@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use chromiumoxide::auth::Credentials;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 use chromiumoxide::cdp::browser_protocol::fetch::{
@@ -27,6 +28,7 @@ use url::Url;
 
 use super::{Engine, EngineError, FetchedPage};
 use crate::guard::{AddressPolicy, GuardError, check_host, check_url};
+use crate::proxy::Proxy;
 
 /// Environment variable naming the Chrome executable, when the installed one is not wanted.
 pub const CHROME_PATH_VARIABLE: &str = "DEEPCRAWL_CHROME";
@@ -90,29 +92,34 @@ struct Session {
 
 pub struct ChromeFetcher {
     policy: AddressPolicy,
+    /// The proxy Chrome is started with, when the user named one.
+    proxy: Option<Proxy>,
     /// Held for a whole page read: Chrome reads one page at a time, which also
     /// keeps this machine's address from hammering a site.
     session: Mutex<Option<Session>>,
 }
 
 impl ChromeFetcher {
-    pub fn new(policy: AddressPolicy) -> Self {
+    pub fn new(policy: AddressPolicy, proxy: Option<Proxy>) -> Self {
         Self {
             policy,
+            proxy,
             session: Mutex::new(None),
         }
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, EngineError> {
         let policy = self.policy;
-        self.with_page(async |page| read_page(page, url, policy).await)
+        let proxy = self.proxy.as_ref();
+        self.with_page(async |page| read_page(page, url, policy, proxy).await)
             .await
     }
 
     /// Displays the page and returns what it looks like.
     pub async fn screenshot(&self, url: &Url, shot: Shot) -> Result<Screenshot, EngineError> {
         let policy = self.policy;
-        self.with_page(async |page| capture_page(page, url, policy, shot).await)
+        let proxy = self.proxy.as_ref();
+        self.with_page(async |page| capture_page(page, url, policy, proxy, shot).await)
             .await
     }
 
@@ -124,7 +131,7 @@ impl ChromeFetcher {
         let mut slot = self.session.lock().await;
         let session = match slot.take() {
             Some(session) => session,
-            None => Session::launch().await?,
+            None => Session::launch(self.proxy.as_ref()).await?,
         };
         let outcome = match tokio::time::timeout(
             PAGE_TIMEOUT,
@@ -152,7 +159,7 @@ impl ChromeFetcher {
 }
 
 impl Session {
-    async fn launch() -> Result<Self, EngineError> {
+    async fn launch(proxy: Option<&Proxy>) -> Result<Self, EngineError> {
         let profile = std::env::temp_dir().join(format!("deepcrawl-chrome-{}", std::process::id()));
         let mut config = BrowserConfig::builder()
             .new_headless_mode()
@@ -161,6 +168,10 @@ impl Session {
             .user_data_dir(&profile)
             .window_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
             .launch_timeout(LAUNCH_TIMEOUT);
+        // Without its credentials: Chrome asks for them page by page, see `open`.
+        if let Some(proxy) = proxy {
+            config = config.arg(("proxy-server", proxy.server().as_str()));
+        }
         if let Some(executable) = std::env::var_os(CHROME_PATH_VARIABLE) {
             config = config.chrome_executable(PathBuf::from(executable));
         }
@@ -209,8 +220,9 @@ async fn read_page(
     page: &Page,
     url: &Url,
     policy: AddressPolicy,
+    proxy: Option<&Proxy>,
 ) -> Result<FetchedPage, EngineError> {
-    let final_url = open(page, url, policy).await?;
+    let final_url = open(page, url, policy, proxy).await?;
     let html = page.content().await.map_err(failed)?;
     if html.trim().is_empty() {
         return Err(EngineError::Empty);
@@ -226,11 +238,12 @@ async fn capture_page(
     page: &Page,
     url: &Url,
     policy: AddressPolicy,
+    proxy: Option<&Proxy>,
     shot: Shot,
 ) -> Result<Screenshot, EngineError> {
     // Before the page loads, so that it is laid out once, at the width asked for.
     resize(page, shot.width, shot.height).await?;
-    let final_url = open(page, url, policy).await?;
+    let final_url = open(page, url, policy, proxy).await?;
 
     let (height, cut_from) = if shot.full_page {
         let height = page_height(page).await?.min(MAX_SHOT_HEIGHT);
@@ -294,7 +307,20 @@ async fn resize(page: &Page, width: u32, height: u32) -> Result<(), EngineError>
 }
 
 /// Loads the address in the tab, waits for the page to settle and returns where it ended up.
-async fn open(page: &Page, url: &Url, policy: AddressPolicy) -> Result<Url, EngineError> {
+async fn open(
+    page: &Page,
+    url: &Url,
+    policy: AddressPolicy,
+    proxy: Option<&Proxy>,
+) -> Result<Url, EngineError> {
+    if let Some((username, password)) = proxy.and_then(Proxy::credentials) {
+        page.authenticate(Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        })
+        .await
+        .map_err(failed)?;
+    }
     // Headless Chrome announces itself in its user agent; sites that refuse it do not refuse Chrome.
     let agent = page
         .user_agent()
@@ -423,6 +449,28 @@ mod tests {
                 "{allowed} must go through"
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "starts the Chrome installed on this machine"]
+    async fn chrome_goes_through_the_proxy_and_answers_its_question() {
+        let policy = AddressPolicy::PublicAndLoopback;
+        let proxy_address = crate::fetch::http::test_server::spawn_proxy().await;
+        let proxy = Proxy::parse(&format!("http://buyer:s3cret@{proxy_address}"), policy)
+            .await
+            .expect("the tests may use a local proxy");
+        let chrome = ChromeFetcher::new(policy, Some(proxy));
+        // A name that resolves nowhere: only the proxy can have answered for it.
+        let page_url = Url::parse("http://shop.invalid/keyboards").expect("test address parses");
+        let read = chrome.fetch(&page_url).await;
+        chrome.shutdown().await;
+        let page = read.expect("the proxy answers");
+        assert!(
+            page.html
+                .contains("Through the proxy: http://shop.invalid/keyboards"),
+            "{}",
+            page.html
+        );
     }
 
     #[tokio::test]
