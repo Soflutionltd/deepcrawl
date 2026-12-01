@@ -230,10 +230,11 @@ pub async fn clone_site(site: &Site, request: CloneRequest<'_>) -> Result<CloneR
         reused: 0,
         bytes: 0,
     };
-    let assets_left = store.fetch_all(wanted, deadline).await?;
+    let assets_left = store.fetch_all(wanted, deadline).await;
 
     // Last, the pages themselves, pointing at the local files.
-    for page in &pages {
+    let mut pages_written = 0;
+    for (index, page) in pages.iter().enumerate() {
         let rewritten = walk(&page.html, &page.address, &mut |address, kind| {
             let target = without_fragment(address.clone()).to_string();
             let local = match kind {
@@ -246,7 +247,17 @@ pub async fn clone_site(site: &Site, request: CloneRequest<'_>) -> Result<CloneR
                 None => link,
             })
         });
-        store.write(&page.file, rewritten.as_bytes()).await?;
+        match store.write(&page.file, rewritten.as_bytes()).await {
+            Ok(()) => pages_written += 1,
+            // The page asked for is the whole request: without it there is no clone.
+            Err(reason) if index == 0 => {
+                return Err(CloneError::Write {
+                    path: request.output.join(&page.file).display().to_string(),
+                    reason,
+                });
+            }
+            Err(reason) => store.failures.push(format!("{}: {reason}", page.address)),
+        }
     }
 
     let entry = pages
@@ -256,7 +267,7 @@ pub async fn clone_site(site: &Site, request: CloneRequest<'_>) -> Result<CloneR
     Ok(CloneReport {
         output: request.output.to_path_buf(),
         entry,
-        pages: pages.len(),
+        pages: pages_written,
         assets_downloaded: store.downloaded,
         assets_reused: store.reused,
         bytes: store.bytes,
@@ -271,11 +282,7 @@ pub async fn clone_site(site: &Site, request: CloneRequest<'_>) -> Result<CloneR
 impl Store<'_> {
     /// Downloads the files asked for and those their stylesheets ask for in turn.
     /// Returns how many were left when the time or the file limit was reached.
-    async fn fetch_all(
-        &mut self,
-        mut wanted: VecDeque<(Url, Kind)>,
-        deadline: Instant,
-    ) -> Result<usize, CloneError> {
+    async fn fetch_all(&mut self, mut wanted: VecDeque<(Url, Kind)>, deadline: Instant) -> usize {
         // Stylesheets are written last: their addresses can only be rewritten once the
         // files they refer to have a place.
         let mut stylesheets: Vec<(Url, PathBuf, String)> = Vec::new();
@@ -314,20 +321,23 @@ impl Store<'_> {
                             MAX_ASSET_BYTES / 1024 / 1024
                         ));
                     }
-                    Fetched::Downloaded(bytes) => {
-                        self.downloaded += 1;
+                    Fetched::Downloaded(bytes) if kind == Kind::Stylesheet => {
+                        let css = String::from_utf8_lossy(&bytes).into_owned();
+                        rewrite_css(&css, &address, &mut |reference, kind| {
+                            wanted.push_back((without_fragment(reference.clone()), kind));
+                            None
+                        });
                         self.files.insert(address.to_string(), Some(file.clone()));
-                        if kind == Kind::Stylesheet {
-                            let css = String::from_utf8_lossy(&bytes).into_owned();
-                            rewrite_css(&css, &address, &mut |reference, kind| {
-                                wanted.push_back((without_fragment(reference.clone()), kind));
-                                None
-                            });
-                            stylesheets.push((address, file, css));
-                        } else {
-                            self.write(&file, &bytes).await?;
-                        }
+                        stylesheets.push((address, file, css));
                     }
+                    Fetched::Downloaded(bytes) => match self.write(&file, &bytes).await {
+                        Ok(()) => {
+                            self.downloaded += 1;
+                            self.files.insert(address.to_string(), Some(file));
+                        }
+                        // Left without a local path: the pages keep pointing at the site.
+                        Err(reason) => self.failures.push(format!("{address}: {reason}")),
+                    },
                 }
             }
             if Instant::now() >= deadline || self.files.len() >= MAX_ASSETS {
@@ -341,14 +351,20 @@ impl Store<'_> {
                 let local = self.files.get(&target).and_then(Option::as_ref)?;
                 Some(relative_link(&file, local))
             });
-            self.write(&file, rewritten.as_bytes()).await?;
+            match self.write(&file, rewritten.as_bytes()).await {
+                Ok(()) => self.downloaded += 1,
+                Err(reason) => {
+                    self.files.insert(address.to_string(), None);
+                    self.failures.push(format!("{address}: {reason}"));
+                }
+            }
         }
         let left: HashSet<&str> = wanted
             .iter()
             .map(|(address, _)| address.as_str())
             .filter(|address| !self.files.contains_key(*address))
             .collect();
-        Ok(left.len())
+        left.len()
     }
 
     async fn fetch(&self, address: &Url, kind: Kind) -> Fetched {
@@ -365,18 +381,48 @@ impl Store<'_> {
         }
     }
 
-    async fn write(&mut self, file: &Path, bytes: &[u8]) -> Result<(), CloneError> {
-        let destination = self.output.join(file);
-        let failed = |error: std::io::Error| CloneError::Write {
-            path: destination.display().to_string(),
-            reason: error.to_string(),
-        };
-        if let Some(folder) = destination.parent() {
-            tokio::fs::create_dir_all(folder).await.map_err(failed)?;
-        }
-        tokio::fs::write(&destination, bytes)
+    /// Writes one file of the clone, and says why when it cannot.
+    ///
+    /// The path is walked folder by folder below the output folder and nothing is
+    /// written through a symbolic link: a link already there, whoever put it, would
+    /// otherwise send the file anywhere on the disk.
+    async fn write(&mut self, file: &Path, bytes: &[u8]) -> Result<(), String> {
+        tokio::fs::create_dir_all(self.output)
             .await
-            .map_err(failed)?;
+            .map_err(|error| format!("{}: {error}", self.output.display()))?;
+        let mut current = self.output.to_path_buf();
+        let parts: Vec<Component<'_>> = file.components().collect();
+        for (index, part) in parts.iter().enumerate() {
+            current.push(part);
+            let is_the_file = index + 1 == parts.len();
+            match tokio::fs::symlink_metadata(&current).await {
+                Ok(found) if found.is_symlink() => {
+                    return Err(format!(
+                        "{} is a symbolic link: nothing is written through it",
+                        current.display()
+                    ));
+                }
+                Ok(found) if found.is_dir() == is_the_file => {
+                    let obstacle = if is_the_file { "folder" } else { "file" };
+                    return Err(format!(
+                        "a {obstacle} is in the way at {}",
+                        current.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !is_the_file {
+                        tokio::fs::create_dir(&current)
+                            .await
+                            .map_err(|error| format!("{}: {error}", current.display()))?;
+                    }
+                }
+                Err(error) => return Err(format!("{}: {error}", current.display())),
+            }
+        }
+        tokio::fs::write(&current, bytes)
+            .await
+            .map_err(|error| format!("{}: {error}", current.display()))?;
         self.bytes += bytes.len() as u64;
         self.written.push(slashed(file));
         Ok(())
@@ -986,6 +1032,67 @@ body { background: url( 'img/bg.png' ) } .i { mask: url(data:image/svg+xml;base6
             "{home}"
         );
         std::fs::remove_dir_all(output).expect("the scratch directory is removed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_is_written_through_a_symbolic_link() {
+        let origin = test_server::spawn().await;
+        let host = origin.trim_start_matches("http://").replace(':', "_");
+        let start = format!("{origin}/clone/");
+        let site = loopback_site();
+
+        // The folder of the host is a link to somewhere else: the clone is refused.
+        let output = scratch("link-output");
+        let outside = scratch("link-outside");
+        std::fs::create_dir_all(&output).expect("the scratch directory is created");
+        std::fs::create_dir_all(&outside).expect("the scratch directory is created");
+        std::os::unix::fs::symlink(&outside, output.join(&host)).expect("the link is created");
+        let request = CloneRequest {
+            url: &start,
+            output: &output,
+            depth: 0,
+            max_pages: 20,
+            start: Start::Request,
+        };
+        let error = clone_site(&site, request)
+            .await
+            .expect_err("the page cannot be written");
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        let escaped = std::fs::read_dir(&outside)
+            .expect("the outside directory is listed")
+            .count();
+        assert_eq!(escaped, 0, "nothing reached the target of the link");
+
+        // One file is a link: that file alone is left out, and the page says where it is.
+        std::fs::remove_file(output.join(&host)).expect("the link is removed");
+        let folder = output.join(&host).join("clone");
+        std::fs::create_dir_all(&folder).expect("the folder is created");
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "untouched").expect("the victim is written");
+        std::os::unix::fs::symlink(&victim, folder.join("site.css")).expect("the link is created");
+        let report = clone_site(&site, request)
+            .await
+            .expect("the page is cloned");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("the victim is read"),
+            "untouched"
+        );
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.contains("site.css") && failure.contains("symbolic link")),
+            "{:?}",
+            report.failures
+        );
+        let page = std::fs::read_to_string(&report.entry).expect("the page is on disk");
+        assert!(
+            page.contains(&format!(r#"href="{origin}/clone/site.css""#)),
+            "{page}"
+        );
+        std::fs::remove_dir_all(output).expect("the scratch directory is removed");
+        std::fs::remove_dir_all(outside).expect("the scratch directory is removed");
     }
 
     #[tokio::test]
