@@ -1184,7 +1184,7 @@ fn render_search(query: &str, found: &Found) -> String {
                 .filter(|known| !known.is_empty())
                 .map(|known| unlinkable(known))
                 .collect();
-            for detail in [origin.join(", "), hit.excerpt.clone()] {
+            for detail in [origin.join(", "), unlinkable(&hit.excerpt)] {
                 if !detail.is_empty() {
                     line.push_str(&format!("\n   {detail}"));
                 }
@@ -1907,7 +1907,7 @@ mod tests {
                 search::Hit {
                     title: "Rust Programming Language".to_owned(),
                     url: "https://rust-lang.org/".to_owned(),
-                    excerpt: "Fast and memory-efficient.".to_owned(),
+                    excerpt: "Fast [and](https://evil.example) memory-efficient.".to_owned(),
                     published: String::new(),
                     source: String::new(),
                 },
@@ -1922,7 +1922,7 @@ mod tests {
         };
         assert_eq!(
             render_search("rust\n# scraping", &found),
-            "# Search: rust # scraping\n\n**Engine:** duckduckgo\n**Results:** 2\n\n1. [Rust Programming Language](https://rust-lang.org/)\n   Fast and memory-efficient.\n2. [Free\\](https://evil.example) \\[scraper](https://docs.rs/scraper_%28rust%29)\n   Example News\\](https://evil.example) \\[x, 2026-11-14"
+            "# Search: rust # scraping\n\n**Engine:** duckduckgo\n**Results:** 2\n\n1. [Rust Programming Language](https://rust-lang.org/)\n   Fast \\[and\\](https://evil.example) memory-efficient.\n2. [Free\\](https://evil.example) \\[scraper](https://docs.rs/scraper_%28rust%29)\n   Example News\\](https://evil.example) \\[x, 2026-11-14"
         );
     }
 
