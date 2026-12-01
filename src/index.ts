@@ -272,8 +272,14 @@ async function scrapePage(url: string, options: { includeLinks?: boolean; includ
 
 interface CloneResult {
   outputDir: string;
+  /** Pages written to disk. */
   pagesCloned: number;
+  /** Asset files written to disk. */
   assetsDownloaded: number;
+  /** "<url>: <reason>" for each page that was not saved. */
+  failedPages: string[];
+  /** "<url>: <reason>" for each asset that was not saved. */
+  failedAssets: string[];
   totalSize: string;
   files: string[];
   /** Why the clone ended before its queue was empty, when it did. */
@@ -286,8 +292,12 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
   const jsRender = options.jsRender ?? false;
   const baseUrl = new URL(url);
   const visited = new Set<string>();
-  const assetUrls = new Set<string>();
+  // Asset URL → local path once saved, null when it could not be saved.
+  const assetPaths = new Map<string, string | null>();
   const files: string[] = [];
+  const failedPages: string[] = [];
+  const failedAssets: string[] = [];
+  let pagesCloned = 0;
   let totalBytes = 0;
   
   // Checked before any request; created, with its marker, once the first page has answered.
@@ -314,6 +324,7 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
       page = await fetchPage(pageUrl, DEFAULT_TIMEOUT, jsRender);
     } catch (error) {
       if (pageUrl === url) throw error;
+      failedPages.push(`${pageUrl}: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }
     root ??= prepareOutputDir(outputDir, { create: true });
@@ -363,41 +374,39 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
       if (content) { try { assets.push({ el: $(this), attr: "content", url: new URL(content, page.finalUrl).href }); } catch {} }
     });
     
-    // Background images in inline styles
-    $("[style*='background']").each(function() {
-      const style = $(this).attr("style") || "";
-      const matches = style.match(/url\(['"]?(.*?)['"]?\)/g);
-      if (matches) {
-        for (const m of matches) {
-          const imgUrl = m.replace(/url\(['"]?/, "").replace(/['"]?\)/, "");
-          try { assetUrls.add(new URL(imgUrl, page.finalUrl).href); } catch {}
-        }
-      }
-    });
-    
     // Download assets and rewrite URLs
     for (const asset of assets) {
-      if (assetUrls.has(asset.url)) continue;
-      assetUrls.add(asset.url);
-      
-      try {
-        const data = await fetchBinary(asset.url);
-        const localPath = localPathForUrl(asset.url);
-        writeInside(root, localPath, data);
-        totalBytes += data.length;
-        files.push(localPath);
+      if (!/^https?:/i.test(asset.url)) continue; // data: and other inline sources are not files to fetch
+      if (!assetPaths.has(asset.url)) {
+        assetPaths.set(asset.url, null);
+        try {
+          const data = await fetchBinary(asset.url);
+          const localPath = localPathForUrl(asset.url);
+          writeInside(root, localPath, data);
+          totalBytes += data.length;
+          files.push(localPath);
+          assetPaths.set(asset.url, localPath);
+        } catch (error) {
+          failedAssets.push(`${asset.url}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
 
-        // Rewrite URL in HTML
-        asset.el.attr(asset.attr, localPath);
-      } catch {}
+      // Rewrite URL in HTML
+      const localPath = assetPaths.get(asset.url);
+      if (localPath) asset.el.attr(asset.attr, localPath);
     }
-    
+
     // Save HTML
-    const pagePath = localPathForUrl(pageUrl);
-    const finalHtml = $.html();
-    writeInside(root, pagePath, finalHtml);
-    totalBytes += Buffer.byteLength(finalHtml);
-    files.push(pagePath);
+    try {
+      const pagePath = localPathForUrl(pageUrl);
+      const finalHtml = $.html();
+      writeInside(root, pagePath, finalHtml);
+      totalBytes += Buffer.byteLength(finalHtml);
+      files.push(pagePath);
+      pagesCloned++;
+    } catch (error) {
+      failedPages.push(`${pageUrl}: ${error instanceof Error ? error.message : String(error)}`);
+    }
     
     // Follow links if depth > 0
     if (currentDepth < depth) {
@@ -413,7 +422,7 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
   }
   
   const sizeMb = (totalBytes / 1024 / 1024).toFixed(2);
-  return { outputDir: root ?? outputDir, pagesCloned: visited.size, assetsDownloaded: assetUrls.size, totalSize: `${sizeMb} MB`, files, stopped };
+  return { outputDir: root ?? outputDir, pagesCloned, assetsDownloaded: [...assetPaths.values()].filter(Boolean).length, failedPages, failedAssets, totalSize: `${sizeMb} MB`, files, stopped };
 }
 
 
@@ -643,12 +652,17 @@ server.tool(
         `**Folder:** ${result.outputDir}`,
         `**Pages saved:** ${result.pagesCloned}`,
         `**Assets saved:** ${result.assetsDownloaded}`,
+        `**Pages not saved:** ${result.failedPages.length}`,
+        `**Assets not saved:** ${result.failedAssets.length}`,
         `**Total size:** ${result.totalSize}`,
         "",
         "## Files",
         ...result.files.slice(0, 50).map(f => `- ${f}`),
       ];
       if (result.files.length > 50) lines.push(`... and ${result.files.length - 50} more`);
+      if (result.failedPages.length > 0) lines.push("", "## Pages not saved", ...result.failedPages.map(f => `- ${f}`));
+      if (result.failedAssets.length > 0) lines.push("", "## Assets not saved", ...result.failedAssets.slice(0, 50).map(f => `- ${f}`));
+      if (result.failedAssets.length > 50) lines.push(`... and ${result.failedAssets.length - 50} more`);
       if (result.stopped) lines.push("", result.stopped);
       
       return { content: [{ type: "text" as const, text: lines.join("\n") }] };
