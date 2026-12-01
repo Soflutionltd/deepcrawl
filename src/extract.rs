@@ -80,13 +80,19 @@ pub fn extract(
         }
     }
     // An address this long is a signed token, an avatar for instance: it stays in the
-    // image list and is kept out of the text, where it would outweigh the sentence around it.
+    // image list, and the text keeps what the image says, not where it is.
     for image in document.select("img[src]").nodes() {
         if image
             .attr("src")
-            .is_some_and(|address| address.len() > MAX_IMAGE_ADDRESS_IN_TEXT)
+            .is_none_or(|address| address.len() <= MAX_IMAGE_ADDRESS_IN_TEXT)
         {
+            continue;
+        }
+        let said = image.attr("alt").unwrap_or_default();
+        if said.trim().is_empty() {
             image.remove_from_parent();
+        } else {
+            image.replace_with_html(as_html_text(said.trim()));
         }
     }
     // Icon-only links have no text left once their SVG is gone: they stay in the link list only.
@@ -96,7 +102,7 @@ pub fn extract(
         }
     }
     // Same for buttons: a close cross or an arrow is a control of the page, not its text.
-    for button in document.select("button").nodes() {
+    for button in document.select("button:not(:has(img))").nodes() {
         if !button.text().chars().any(char::is_alphanumeric) {
             button.remove_from_parent();
         }
@@ -151,8 +157,8 @@ fn main_content(html: &str, page_url: &Url) -> Option<String> {
     (!content.trim().is_empty()).then_some(content)
 }
 
-/// Images whose address is longer than this are left out of the markdown.
-const MAX_IMAGE_ADDRESS_IN_TEXT: usize = 300;
+/// An image whose address is longer than this is written in the markdown as its description alone.
+const MAX_IMAGE_ADDRESS_IN_TEXT: usize = 200;
 
 /// An article this long is trusted as the content of its page.
 const TRUSTED_ARTICLE_LENGTH: usize = 2000;
@@ -192,6 +198,12 @@ fn to_markdown(html: &str, drop_navigation: bool) -> Result<String, ExtractError
     Ok(collapse_blank_lines(
         converted.content.unwrap_or_default().trim(),
     ))
+}
+
+fn as_html_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn meta_content(document: &Document, selector: &str) -> String {
@@ -474,13 +486,26 @@ mod tests {
         let avatar = format!("https://example.org/avatar/{}", "t".repeat(400));
         let html = format!(
             "<html><body><h1>Package</h1><button>×</button><button>Install now</button>\
-<p>Kept by <a href=\"/~someone\"><img src=\"{avatar}\" alt=\"someone\"></a> and \
+<button><img src=\"/thumb.jpg\" alt=\"The kitchen\"></button>\
+<p>Kept by <a href=\"/~someone\"><img src=\"{avatar}\" alt=\"someone & co\"></a> and \
 <img src=\"/logo.png\" alt=\"logo\">.</p></body></html>"
         );
         let extracted = extract(&html, &page_url(), everything()).expect("the page converts");
         assert!(!extracted.markdown.contains('×'), "{}", extracted.markdown);
         assert!(
             extracted.markdown.contains("Install now"),
+            "{}",
+            extracted.markdown
+        );
+        assert!(
+            extracted
+                .markdown
+                .contains("[someone & co](https://example.org/~someone)"),
+            "{}",
+            extracted.markdown
+        );
+        assert!(
+            extracted.markdown.contains("thumb.jpg"),
             "{}",
             extracted.markdown
         );

@@ -21,8 +21,8 @@ const CRAWL_CONCURRENCY: usize = 4;
 pub const CRAWL_BUDGET: Duration = Duration::from_secs(90);
 const MAP_BUDGET: Duration = Duration::from_secs(45);
 const MAX_SITEMAP_FILES: usize = 20;
-/// A site without a sitemap is mapped by following its links: this many links away from
-/// the page given, and no more than this many pages read for it.
+/// A site without a sitemap is mapped by following its links: pages up to this many links
+/// away from the page given are read for their links, and no more than this many of them.
 const MAP_WALK_DEPTH: usize = 2;
 const MAP_WALK_PAGES: usize = 20;
 /// A page read for its links less than this long ago is not read again.
@@ -383,7 +383,10 @@ impl Site {
         let mut attempted = 0;
         while !waiting.is_empty() && !collected.is_full() {
             if attempted >= MAP_WALK_PAGES || Instant::now() >= deadline {
-                walk.cut_short = true;
+                // Pages that would not be read anyway are not a reason to call the list partial.
+                walk.cut_short = waiting
+                    .iter()
+                    .any(|(page, _)| robots.allows(page) && is_a_page(page));
                 break;
             }
             let room = CRAWL_CONCURRENCY.min(MAP_WALK_PAGES - attempted);
@@ -981,7 +984,7 @@ mod tests {
         assert_eq!(
             found,
             ["/site/c", "/site/gone", "/site/away"],
-            "/site/away is two links away: listed, and not read"
+            "/site/away is linked from a page two links away: listed, and not read"
         );
         assert_eq!(walk.found, found.len());
     }
