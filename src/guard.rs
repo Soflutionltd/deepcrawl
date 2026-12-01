@@ -69,10 +69,12 @@ pub fn check_url(url: &Url, policy: AddressPolicy) -> Result<(), GuardError> {
     }
 }
 
-/// Refuses a host name whose every address is off limits, with a message that says why.
+/// Refuses a host name with any address off limits, with a message that says why.
 ///
-/// [`GuardedResolver`] is what enforces the policy; a refusal there only surfaces as a
-/// generic connection error, so this asks first. A name that does not resolve at all is
+/// For the plain request [`GuardedResolver`] is what enforces the policy; a refusal there
+/// only surfaces as a generic connection error, so this asks first. The browser engines
+/// resolve names themselves and pick among the addresses on their own, which is why one
+/// private address is enough to refuse the name. A name that does not resolve at all is
 /// left to the request, which reports it.
 pub async fn check_host(url: &Url, policy: AddressPolicy) -> Result<(), GuardError> {
     let Some(Host::Domain(host)) = url.host() else {
@@ -81,7 +83,7 @@ pub async fn check_host(url: &Url, policy: AddressPolicy) -> Result<(), GuardErr
     let Ok(mut resolved) = tokio::net::lookup_host((host, 0)).await else {
         return Ok(());
     };
-    if resolved.any(|address| policy.allows(address.ip())) {
+    if resolved.all(|address| policy.allows(address.ip())) {
         Ok(())
     } else {
         Err(GuardError::PrivateAddress(host.to_owned()))
