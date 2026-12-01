@@ -47,43 +47,55 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
 
-      - name: Use the packaging files of the default branch
+      # Since 2.0 the server is a native executable, installed by npm for the platform at
+      # hand. The .mcpb bundle is still the one of 1.x, which packs JavaScript only: until it
+      # carries the executables, a 2.x version is not bundled, instead of shipping an empty one.
+      - name: Skip a version whose server is a native executable
+        id: native
         if: steps.check.outputs.skip != 'true'
+        run: |
+          if node -e "process.exit(Object.keys(require('./package.json').optionalDependencies ?? {}).some((name) => name.startsWith('deepcrawl-mcp-')) ? 0 : 1)"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::$TAG is a native version: no .mcpb bundle is built for it yet, and the MCP Registry is left as it is"
+          fi
+
+      - name: Use the packaging files of the default branch
+        if: steps.check.outputs.skip != 'true' && steps.native.outputs.skip != 'true'
         run: git checkout ${{ github.sha }} -- .mcp scripts/build-mcpb.mjs
 
       - uses: actions/setup-node@v4
-        if: steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.skip != 'true' && steps.native.outputs.skip != 'true'
         with:
           node-version: '22'
 
       - name: Build
-        if: steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.skip != 'true' && steps.native.outputs.skip != 'true'
         run: |
           npm ci
           npm run build --if-present
 
       - name: Bundle
-        if: steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.skip != 'true' && steps.native.outputs.skip != 'true'
         run: |
           node scripts/build-mcpb.mjs "$TAG"
           mv deepcrawl-*.mcpb deepcrawl.mcpb
           echo "SHA=$(sha256sum deepcrawl.mcpb | cut -d' ' -f1)" >> "$GITHUB_ENV"
 
       - name: Attach to the release
-        if: steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.skip != 'true' && steps.native.outputs.skip != 'true'
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "deepcrawl $TAG" --generate-notes
           gh release upload "$TAG" deepcrawl.mcpb --clobber
 
       - name: Write server.json
-        if: steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.skip != 'true' && steps.native.outputs.skip != 'true'
         run: |
           jq --arg v "$V" --arg u "https://github.com/${{ github.repository }}/releases/download/$TAG/deepcrawl.mcpb" --arg s "$SHA" \
             '.version=$v | .packages[0].identifier=$u | .packages[0].fileSha256=$s' .mcp/server.json > server.json
           cat server.json
 
       - name: Publish to the MCP Registry
-        if: steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.skip != 'true' && steps.native.outputs.skip != 'true'
         run: |
           curl -fsSL https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz | tar xz mcp-publisher
           ./mcp-publisher login dns --domain soflution.com --private-key "$MCP_DNS_PRIVATE_KEY"

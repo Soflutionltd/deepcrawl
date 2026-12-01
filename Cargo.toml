@@ -1,6 +1,6 @@
 [package]
 name = "deepcrawl"
-version = "2.0.0-alpha.1"
+version = "2.0.0-beta.1"
 edition = "2024"
 description = "MCP server that reads public web pages as clean markdown, without an API key."
 license = "MIT"
@@ -47,6 +47,10 @@ panic = "abort"
 # otherwise passes 30 GB. Our own code keeps its own.
 [profile.dev.package."*"]
 debug = false
+
+# What is shipped carries no symbol table: a quarter of the size of the executable.
+[profile.release]
+strip = true
 
 # Moli builds against modified copies of these crates. Cargo only applies patches declared by
 # the package being built, so its table is repeated here, at the revisions of Moli v1.1.28.

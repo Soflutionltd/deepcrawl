@@ -1,0 +1,110 @@
+# Builds the deepcrawl executable for each platform, checks that it starts and answers,
+# and keeps it as an artifact, with its npm package for the platforms that are shipped.
+# Nothing is published here: the Release workflow calls this one, then publishes.
+#
+# Run it on any commit by pushing a tag named build-<anything>.
+name: Build
+
+on:
+  push:
+    tags: ['build-*']
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  executable:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    # A platform that is not shipped yet is built to know where it stands, not to block the others.
+    continue-on-error: ${{ !matrix.shipped }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            shipped: true
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            shipped: true
+          - target: x86_64-unknown-linux-gnu
+            # The oldest image available: the executable then runs on older systems too.
+            runner: ubuntu-22.04
+            shipped: true
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            shipped: false
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            shipped: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: The executable and the npm package carry the same version
+        shell: bash
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          npm_version=$(node -p "require('./package.json').version")
+          if [ "$cargo_version" != "$npm_version" ]; then
+            echo "::error::Cargo.toml says $cargo_version, package.json says $npm_version"
+            exit 1
+          fi
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Locate the executable
+        id: built
+        shell: bash
+        run: |
+          file=target/${{ matrix.target }}/release/deepcrawl-mcp
+          if [ -f "$file.exe" ]; then file="$file.exe"; fi
+          ls -l "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
+      - name: The executable starts and lists its tools
+        run: node scripts/smoke.mjs ${{ steps.built.outputs.file }}
+
+      - name: The launcher and the packaging scripts
+        run: npm test
+
+      - name: npm package of the platform
+        if: matrix.shipped
+        shell: bash
+        run: |
+          folder=$(node scripts/platform-package.mjs ${{ matrix.target }} ${{ steps.built.outputs.file }})
+          (cd "$folder" && npm pack --pack-destination "$GITHUB_WORKSPACE")
+          ls -l ./*.tgz
+
+      - name: Keep the npm package
+        if: matrix.shipped
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ matrix.target }}
+          path: '*.tgz'
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Keep the executable
+        if: ${{ !matrix.shipped }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: executable-${{ matrix.target }}
+          path: ${{ steps.built.outputs.file }}
+          if-no-files-found: error
+          retention-days: 14

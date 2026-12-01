@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/deepcrawl-mcp"><img src="https://img.shields.io/npm/v/deepcrawl-mcp.svg?style=flat-square&color=06b6d4" alt="npm version" /></a>
-  <img src="https://img.shields.io/badge/tools-4-8b5cf6?style=flat-square" alt="4 tools" />
+  <img src="https://img.shields.io/badge/tools-9-8b5cf6?style=flat-square" alt="9 tools" />
   <img src="https://img.shields.io/badge/price-free-06b6d4?style=flat-square" alt="free" />
   <img src="https://img.shields.io/badge/API_keys-none-06b6d4?style=flat-square" alt="no API keys" />
 </p>
@@ -16,13 +16,15 @@
 
 ---
 
-**Clone, scrape and crawl any website.** Free Firecrawl alternative. No API keys, no rate limits, no subscription.
+**Read the public web from your agent: scrape, crawl, search, extract, screenshot, interact and clone.** Runs on your machine. No API key, no account, no subscription.
 
-## Quick Start
+deepcrawl is one native executable. It reads a page with the cheapest engine that gets its content: a plain request, then [Moli](https://github.com/lexmount/moli), a headless browser engine compiled in, then the Chrome installed on your machine for the pages that refuse everything else.
 
-**Cursor (one-click):** Click the "Install in Cursor" button above.
+## Quick start
 
-**Manual MCP config:**
+**Cursor (one click):** the "Install in Cursor" button above.
+
+**Any MCP client:**
 ```json
 {
   "mcpServers": {
@@ -34,93 +36,59 @@
 }
 ```
 
-### Automatic updates
-
-Every install below keeps itself up to date, without restarting Claude or Cursor. The MCP client talks to a small supervisor (`bin/supervise.cjs`) that stays connected while the server runs behind it. At start-up and every 6 hours it asks npm for the latest `deepcrawl-mcp`, installs it in the background in `~/.soflution/mcp/deepcrawl-mcp/`, and switches over as soon as no request is in flight (the client is told the tool list may have changed). A version that fails to start is rolled back at once and never picked again on that machine. npm checks the integrity of every download, and releases are published from GitHub Actions with provenance.
-
-The only network call is that version check to `registry.npmjs.org`; nothing about your machine or your use is sent. Turn it off with `NO_UPDATE_NOTIFIER=1` (or `SOFLUTION_AUTO_UPDATE=0`). Started directly with `node dist/...`, deepcrawl-mcp does not update itself and only mentions a newer version in its first tool result.
-
-**CLI:**
-```bash
-npx deepcrawl-mcp@latest
-```
+Node 18.17 or later is needed to start it; the server itself is the executable npm installs for your system (macOS on Apple silicon and Intel, Linux x64). Chrome is optional: without it, the pages only Chrome can read, screenshots and `deepcrawl_interact` are not available, and the rest works.
 
 ## Tools
 
-### `deepcrawl_scrape`
-Scrape a single page and return clean markdown. Extracts title, description, links, images, and metadata. Strips navigation, footer, ads, and tracking.
+| Tool | What it does |
+|------|--------------|
+| `deepcrawl_scrape` | One page as clean markdown, with its title, description, images and links. Reads PDFs as text. `trackChanges` says what changed since the last tracked reading. |
+| `deepcrawl_batch` | Up to 20 pages in one call, four at a time, in the order asked. |
+| `deepcrawl_search` | A web search: up to 10 results with title, address and excerpt. |
+| `deepcrawl_map` | The addresses of a site, from its sitemaps, robots.txt and the links of a page. |
+| `deepcrawl_crawl` | Follows the links of a site and returns the start of each page. Respects robots.txt. `includePaths`, `excludePaths` and `maxDepth` keep it to the part you need. |
+| `deepcrawl_extract` | The data of a page as JSON: metadata, schema.org JSON-LD, and the fields you point at with CSS selectors. |
+| `deepcrawl_screenshot` | The page as Chrome displays it: the window or the whole page, PNG or JPEG, at the width you ask for. |
+| `deepcrawl_interact` | Clicks, types, scrolls and waits on a page in Chrome, then returns what the page has become. |
+| `deepcrawl_clone` | Copies a page, or several, to a folder with their CSS, scripts, images and fonts, addresses rewritten to the local files. |
 
-```
-"Scrape https://example.com and give me the main content"
-```
+Every tool describes its parameters to the agent; the server also sends instructions at connection on which tool to use when.
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `url` | required | Page URL to scrape |
-| `mainContentOnly` | `true` | Extract only main content (skip nav/footer) |
-| `includeLinks` | `true` | Include discovered links |
-| `includeImages` | `true` | Include image URLs |
+## What it will not do
 
-### `deepcrawl_clone`
-Clone a full page with all assets: HTML, CSS, JS, images, fonts, favicons. Downloads everything into a local folder, rewrites URLs to relative paths. Open `index.html` in a browser and it works.
+- **Reach your machine or your network.** Only `http` and `https` addresses on the public internet are read. A local or private address, a host name that resolves to one, and every redirect to one are refused. What a page loads by itself inside a browser engine is filtered by that engine, which is weaker: do not use deepcrawl as a wall in front of an internal network.
+- **Log in.** It keeps no cookies between calls and types into no password, card or one-time-code field.
+- **Solve CAPTCHAs.** A site that puts one in front of its pages is reported as not read.
+- **Pretend.** A page no engine could confirm comes back with a warning; a search or a read that was refused is an error, never an empty result.
 
-```
-"Clone https://competitor.com into a local folder"
-```
+## Options
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `url` | required | Page URL to clone |
-| `outputDir` | `~/deepcrawl-clones/<domain>` | Output folder |
-| `depth` | `0` | Link depth: 0 = single page, 1+ = follow links |
+Environment variables, set where the server is configured:
 
-### `deepcrawl_crawl`
-Crawl an entire site following internal links. Returns every page as clean markdown. Great for content analysis, SEO audit, or feeding a RAG pipeline.
+| Variable | Effect |
+|----------|--------|
+| `DEEPCRAWL_PROXY` | `http://user:password@host:port`: every engine goes through this proxy. Only a proxy on the public internet is accepted. |
+| `DEEPCRAWL_CHROME` | Path of the Chrome executable to use instead of the installed one. |
+| `DEEPCRAWL_CACHE_DIR` | Where crawled pages (kept a day) and tracked pages are stored. Defaults to the cache folder of your system. |
 
-```
-"Crawl https://docs.example.com and return all pages as markdown"
-```
+## Automatic updates
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `url` | required | Starting URL |
-| `maxPages` | `20` | Max pages to crawl (max: 100) |
-| `includeImages` | `false` | Include image URLs per page |
+The MCP client talks to a small supervisor (`bin/supervise.cjs`) that stays connected while the server runs behind it. At start-up and every 6 hours it asks npm for the latest `deepcrawl-mcp`, installs it in the background in `~/.soflution/mcp/deepcrawl-mcp/`, and switches over as soon as no request is in flight. A version that fails to start is rolled back at once and never picked again on that machine. npm checks the integrity of every download, and releases are published from GitHub Actions with provenance.
 
-### `deepcrawl_map`
-Discover all URLs from a site via sitemap.xml parsing and homepage link crawling. Run this before a crawl to see the site's scope.
+The only network call of the supervisor is that version check to `registry.npmjs.org`; nothing about your machine or your use is sent. Turn it off with `NO_UPDATE_NOTIFIER=1` (or `SOFLUTION_AUTO_UPDATE=0`).
 
-```
-"Map all pages on https://example.com"
-```
+## Next to a hosted service
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `url` | required | Site URL |
-| `maxUrls` | `200` | Max URLs to discover |
+A hosted scraping service such as Firecrawl runs the browsers and the proxies for you, at volume, and bills by the page. deepcrawl runs on the machine of the agent: it costs nothing and sends your requests to no third party, and it reads from your own address, one machine at a time. Sites that block that address need a proxy of your own (`DEEPCRAWL_PROXY`).
 
-## vs Firecrawl
-
-| | deepcrawl | Firecrawl |
-|---|---|---|
-| Price | Free | $19+/mo |
-| API key | None | Required |
-| Rate limits | None | Yes |
-| Scrape to markdown | Yes | Yes |
-| Full site crawl | Yes | Yes |
-| Site map | Yes | Yes |
-| Clone with assets | **Yes** | No |
-| JS rendering | **Yes** (via Playwright) | Yes |
-| Anti-bot bypass | Partial (UA rotation, headers, delays) | Yes |
-
-deepcrawl handles static sites out of the box. For JS-heavy SPAs (React, Next.js, SvelteKit), install Playwright for full rendering:
+## Build from source
 
 ```bash
-npm install -g playwright
-npx playwright install chromium
+cargo build --release
+cargo test
 ```
 
-Once installed, deepcrawl auto-detects Playwright and enables JS rendering. Use `jsRender: true` on any tool to activate it. All tools also include UA rotation, realistic browser headers, and random delays to avoid basic bot detection.
+The bench reads a set of public sites through the real executable, from plain pages to pages behind anti-bot layers. It needs the network and is run on purpose: see `tests/sites.rs`.
 
 ## Also by Soflution
 
@@ -129,4 +97,4 @@ Once installed, deepcrawl auto-detects Playwright and enables JS rendering. Use 
 
 ## License
 
-MIT
+MIT. The executable includes the [Moli](https://github.com/lexmount/moli) browser engine (MIT or Apache-2.0): see `NOTICE`.

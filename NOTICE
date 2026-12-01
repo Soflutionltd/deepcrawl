@@ -1,0 +1,13 @@
+deepcrawl
+Copyright (c) Soflution Ltd
+Licensed under the MIT License (see LICENSE).
+
+The deepcrawl executable includes the Moli browser engine.
+
+Moli (https://github.com/lexmount/moli)
+Licensed under the Apache License, Version 2.0, or the MIT License, at your option.
+A copy of the Apache License is available at https://www.apache.org/licenses/LICENSE-2.0
+
+Moli itself builds on the V8 JavaScript engine, Servo's Stylo, and other open source
+components; their licenses are listed in the Moli repository, under `licenses/` and
+`license-metadata.json`.

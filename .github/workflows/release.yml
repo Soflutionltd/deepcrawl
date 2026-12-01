@@ -1,12 +1,15 @@
 # Ships a new version as soon as the version in package.json changes on main:
-#   1. builds and publishes the package to npm (with provenance), unless that version is already there;
-#   2. creates the vX.Y.Z tag and GitHub release;
-#   3. starts the MCP Registry workflow (when the repository has one), which builds the .mcpb bundle.
-# Everyone installed with `npx -y <package>@latest` or with the .mcpb extension then updates on their own.
+#   1. builds the executable of every shipped platform (the Build workflow);
+#   2. publishes one npm package per platform, then deepcrawl-mcp itself, with provenance;
+#   3. creates the vX.Y.Z tag and the GitHub release.
 #
-# npm needs the NPM_TOKEN secret (an npm "Automation" granular token with publish rights).
-# Without it, step 1 is skipped with a warning and the rest still runs; run this workflow by hand
-# (Actions > Release > Run workflow) once the secret exists to publish the missing version.
+# A version with a suffix (2.0.0-beta.1) is a preview: it is published under the npm tag
+# "next" and marked as a pre-release on GitHub. Only a plain version (2.0.0) becomes
+# "latest", which is what `npx deepcrawl-mcp@latest` and every installation that updates
+# itself pick up.
+#
+# npm needs the NPM_TOKEN secret (an npm "Automation" granular token with publish rights
+# on deepcrawl-mcp and on the deepcrawl-mcp-* packages). Without it nothing is published.
 name: Release
 
 on:
@@ -16,19 +19,53 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      npm_tag: ${{ steps.read.outputs.npm_tag }}
+      published: ${{ steps.read.outputs.published }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the version
+        id: read
+        run: |
+          version=$(node -p "require('./package.json').version")
+          case "$version" in
+            *-*) npm_tag=next ;;
+            *) npm_tag=latest ;;
+          esac
+          if npm view "deepcrawl-mcp@$version" version >/dev/null 2>&1; then published=true; else published=false; fi
+          {
+            echo "version=$version"
+            echo "npm_tag=$npm_tag"
+            echo "published=$published"
+          } >> "$GITHUB_OUTPUT"
+          echo "deepcrawl-mcp $version, npm tag $npm_tag, already on npm: $published"
+
+  build:
+    needs: version
+    if: needs.version.outputs.published == 'false'
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     env:
       GH_TOKEN: ${{ github.token }}
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      V: ${{ needs.version.outputs.version }}
+      NPM_TAG: ${{ needs.version.outputs.npm_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,40 +76,52 @@ jobs:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
-      - name: Read the version
+      - name: Stop without the npm token
         run: |
-          echo "NAME=$(node -p "require('./package.json').name")" >> "$GITHUB_ENV"
-          echo "V=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
-
-      - name: Build
-        run: |
-          npm ci
-          npm run build --if-present
-
-      - name: Publish to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if npm view "$NAME@$V" version >/dev/null 2>&1; then
-            echo "$NAME@$V is already on npm"
-          elif [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::warning::NPM_TOKEN is not set: $NAME@$V was not published to npm"
-          else
-            npm publish --provenance --access public
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::NPM_TOKEN is not set: deepcrawl-mcp $V was not published"
+            exit 1
           fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: platform-packages
+          merge-multiple: true
+
+      - name: Every platform the main package lists was built
+        run: |
+          for name in $(node -p "Object.keys(require('./package.json').optionalDependencies).join(' ')"); do
+            if ! ls "platform-packages/$name-$V.tgz" >/dev/null 2>&1; then
+              echo "::error::$name-$V.tgz was not built"
+              exit 1
+            fi
+          done
+
+      # The platform packages go first: the main one must never be on npm before the
+      # executables it installs.
+      - name: Publish the platform packages
+        run: |
+          for package in platform-packages/*.tgz; do
+            name=$(basename "$package" "-$V.tgz")
+            if npm view "$name@$V" version >/dev/null 2>&1; then
+              echo "$name@$V is already on npm"
+            else
+              npm publish "$package" --provenance --access public --tag "$NPM_TAG"
+            fi
+          done
+
+      - name: Publish deepcrawl-mcp
+        run: npm publish --provenance --access public --tag "$NPM_TAG"
 
       - name: Tag and GitHub release
         run: |
           if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then
             echo "v$V already exists"
-            echo "NEW_TAG=false" >> "$GITHUB_ENV"
           else
             git tag "v$V"
             git push origin "v$V"
-            gh release create "v$V" --title "$NAME v$V" --generate-notes
-            echo "NEW_TAG=true" >> "$GITHUB_ENV"
+            prerelease=""
+            if [ "$NPM_TAG" = "next" ]; then prerelease="--prerelease"; fi
+            gh release create "v$V" --title "deepcrawl-mcp v$V" --generate-notes $prerelease
           fi
-
-      - name: Build the .mcpb bundle and publish to the MCP Registry
-        if: env.NEW_TAG == 'true' && hashFiles('.github/workflows/mcp-registry.yml') != ''
-        run: gh workflow run mcp-registry.yml -f tag="v$V"
