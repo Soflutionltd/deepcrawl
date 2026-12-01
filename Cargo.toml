@@ -41,6 +41,11 @@ url = "2.5.8"
 [profile.dev]
 panic = "abort"
 
+# No debug information for the dependencies: with Moli and V8 among them the build folder
+# otherwise passes 30 GB. Our own code keeps its own.
+[profile.dev.package."*"]
+debug = false
+
 # Moli builds against modified copies of these crates. Cargo only applies patches declared by
 # the package being built, so its table is repeated here, at the revisions of Moli v1.1.28.
 [patch.crates-io]
