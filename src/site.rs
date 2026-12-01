@@ -366,7 +366,7 @@ impl Site {
     }
 
     /// The site's robots.txt; a site that has none, or whose file cannot be fetched, sets no rule.
-    async fn robots(&self, site: &Url) -> Robots {
+    pub async fn robots(&self, site: &Url) -> Robots {
         let Ok(address) = site.join("/robots.txt") else {
             return Robots::allow_all();
         };
@@ -387,7 +387,7 @@ impl Site {
     }
 }
 
-fn host_of(url: &Url) -> String {
+pub fn host_of(url: &Url) -> String {
     url.host_str().unwrap_or_default().to_owned()
 }
 
@@ -397,13 +397,13 @@ fn site_name(url: &Url) -> Option<&str> {
     Some(host.strip_prefix("www.").unwrap_or(host))
 }
 
-fn without_fragment(mut url: Url) -> Url {
+pub fn without_fragment(mut url: Url) -> Url {
     url.set_fragment(None);
     url
 }
 
 /// The address as a page of `site`: http or https, same site, no fragment. `None` for anything else.
-fn page_of_site(address: &str, site: &Url) -> Option<Url> {
+pub fn page_of_site(address: &str, site: &Url) -> Option<Url> {
     let page = Url::parse(address.trim()).ok()?;
     let belongs =
         matches!(page.scheme(), "http" | "https") && site_name(&page)? == site_name(site)?;
@@ -411,7 +411,7 @@ fn page_of_site(address: &str, site: &Url) -> Option<Url> {
 }
 
 /// False for an address whose path ends like a file to download or an asset.
-fn is_a_page(url: &Url) -> bool {
+pub fn is_a_page(url: &Url) -> bool {
     let last_segment = url.path().rsplit('/').next().unwrap_or_default();
     match last_segment.rsplit_once('.') {
         Some((_, extension)) => !FILE_EXTENSIONS

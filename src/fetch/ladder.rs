@@ -84,29 +84,30 @@ enum Quality {
 struct Fallback {
     reading: Reading,
     quality: Quality,
+    /// The page as the engine returned it, for callers that want more than its text.
+    html: String,
 }
 
 #[derive(Debug)]
 enum Step {
-    Return(Reading),
+    Return(Fallback),
     Keep(Fallback),
 }
 
 /// Decides what a short reading is worth next to the one already kept.
-fn weigh(kept: Option<Fallback>, reading: Reading, quality: Quality) -> Step {
-    let newcomer = Fallback { reading, quality };
+fn weigh(kept: Option<Fallback>, newcomer: Fallback) -> Step {
     let Some(kept) = kept else {
         return Step::Keep(newcomer);
     };
     let length = |fallback: &Fallback| fallback.reading.extracted.markdown.chars().count();
-    match (kept.quality, quality) {
+    match (kept.quality, newcomer.quality) {
         // Any real text beats a consent screen; a second consent screen changes nothing.
         (Quality::ConsentWall, Quality::ConsentWall) => Step::Keep(kept),
         (Quality::ConsentWall, _) => Step::Keep(newcomer),
         (_, Quality::ConsentWall) => Step::Keep(kept),
         _ if saw_more(length(&kept), length(&newcomer)) => Step::Keep(newcomer),
         // Two engines agree the page is short: it is short, the lighter engine's reading stands.
-        _ => Step::Return(kept.reading),
+        _ => Step::Return(kept),
     }
 }
 
@@ -203,6 +204,17 @@ impl Ladder {
         options: ExtractOptions,
         start: Start,
     ) -> Result<Reading, ReadError> {
+        let (reading, _html) = self.read_with_html(raw_url, options, start).await?;
+        Ok(reading)
+    }
+
+    /// Like [`Ladder::read`], and also returns the HTML of the page that was read.
+    pub async fn read_with_html(
+        &self,
+        raw_url: &str,
+        options: ExtractOptions,
+        start: Start,
+    ) -> Result<(Reading, String), ReadError> {
         let url = parse_url(raw_url, self.policy)?;
         check_host(&url, self.policy).await?;
 
@@ -233,12 +245,17 @@ impl Ladder {
                 extracted,
             };
             match judge(&reading.extracted.markdown) {
-                Quality::Full => return Ok(reading),
+                Quality::Full => return Ok((reading, page.html)),
                 Quality::Challenge => attempts.push(format!("{engine}: anti-bot page")),
                 Quality::NoText => attempts.push(format!("{engine}: no text")),
                 quality @ (Quality::Thin | Quality::ConsentWall) => {
-                    match weigh(kept.take(), reading, quality) {
-                        Step::Return(reading) => return Ok(reading),
+                    let newcomer = Fallback {
+                        reading,
+                        quality,
+                        html: page.html,
+                    };
+                    match weigh(kept.take(), newcomer) {
+                        Step::Return(fallback) => return Ok((fallback.reading, fallback.html)),
                         Step::Keep(fallback) => kept = Some(fallback),
                     }
                 }
@@ -246,7 +263,7 @@ impl Ladder {
         }
 
         match kept {
-            Some(fallback) => Ok(fallback.reading),
+            Some(fallback) => Ok((fallback.reading, fallback.html)),
             None => Err(ReadError::Unreadable {
                 url: url.into(),
                 attempts: attempts.join("; "),
@@ -320,11 +337,16 @@ mod tests {
         }
     }
 
-    fn keep(engine: Engine, markdown: &str, quality: Quality) -> Option<Fallback> {
-        Some(Fallback {
+    fn candidate(engine: Engine, markdown: &str, quality: Quality) -> Fallback {
+        Fallback {
             reading: reading(engine, markdown),
             quality,
-        })
+            html: format!("<p>{markdown}</p>"),
+        }
+    }
+
+    fn keep(engine: Engine, markdown: &str, quality: Quality) -> Option<Fallback> {
+        Some(candidate(engine, markdown, quality))
     }
 
     #[test]
@@ -336,15 +358,22 @@ mod tests {
 
     #[test]
     fn the_first_short_reading_is_kept_and_the_next_engine_asked() {
-        let step = weigh(None, reading(Engine::Http, "short"), Quality::Thin);
+        let step = weigh(None, candidate(Engine::Http, "short", Quality::Thin));
         assert!(matches!(step, Step::Keep(fallback) if fallback.reading.engine == Engine::Http));
     }
 
     #[test]
     fn two_engines_agreeing_on_a_short_page_end_the_climb() {
         let kept = keep(Engine::Http, "a short page", Quality::Thin);
-        let step = weigh(kept, reading(Engine::Moli, "a short page!"), Quality::Thin);
-        assert!(matches!(step, Step::Return(reading) if reading.engine == Engine::Http));
+        let step = weigh(
+            kept,
+            candidate(Engine::Moli, "a short page!", Quality::Thin),
+        );
+        assert!(matches!(
+            step,
+            Step::Return(fallback)
+                if fallback.reading.engine == Engine::Http && fallback.html == "<p>a short page</p>"
+        ));
     }
 
     #[test]
@@ -352,8 +381,11 @@ mod tests {
         let kept = keep(Engine::Http, "shell", Quality::Thin);
         let step = weigh(
             kept,
-            reading(Engine::Moli, "the rendered page with its text"),
-            Quality::Thin,
+            candidate(
+                Engine::Moli,
+                "the rendered page with its text",
+                Quality::Thin,
+            ),
         );
         assert!(matches!(step, Step::Keep(fallback) if fallback.reading.engine == Engine::Moli));
     }
@@ -363,15 +395,13 @@ mod tests {
         let wall = "cookies cookies cookies and a long explanation of them";
         let step = weigh(
             keep(Engine::Moli, wall, Quality::ConsentWall),
-            reading(Engine::Chrome, "the page"),
-            Quality::Thin,
+            candidate(Engine::Chrome, "the page", Quality::Thin),
         );
         assert!(matches!(step, Step::Keep(fallback) if fallback.reading.engine == Engine::Chrome));
 
         let step = weigh(
             keep(Engine::Http, "the page", Quality::Thin),
-            reading(Engine::Moli, wall),
-            Quality::ConsentWall,
+            candidate(Engine::Moli, wall, Quality::ConsentWall),
         );
         assert!(matches!(step, Step::Keep(fallback) if fallback.reading.engine == Engine::Http));
     }
