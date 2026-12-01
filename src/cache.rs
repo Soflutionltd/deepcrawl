@@ -142,7 +142,8 @@ impl Cache {
                 .map_err(|error| failed(error.to_string()))?;
             // A file dated in the future has no age yet: it is kept.
             let expired = modified.elapsed().is_ok_and(|age| age > RETENTION);
-            if metadata.is_file() && expired {
+            // The directory may be one the user chose and keeps other things in.
+            if metadata.is_file() && expired && is_an_entry(&entry.file_name().to_string_lossy()) {
                 tokio::fs::remove_file(entry.path())
                     .await
                     .map_err(|error| failed(error.to_string()))?;
@@ -159,6 +160,19 @@ impl Cache {
         let digest = Sha256::digest(format!("{rung}\n{url}").as_bytes());
         self.directory.join(format!("{}.json", hex::encode(digest)))
     }
+}
+
+/// True for the names this cache gives its files: a SHA-256 in hexadecimal, then `.json`,
+/// or `.<process>.tmp` for a draft left behind by a write that was interrupted.
+fn is_an_entry(file_name: &str) -> bool {
+    let Some((digest, extension)) = file_name.split_once('.') else {
+        return false;
+    };
+    let is_a_digest = digest.len() == 64
+        && digest
+            .chars()
+            .all(|character| matches!(character, '0'..='9' | 'a'..='f'));
+    is_a_digest && (extension == "json" || extension.ends_with(".tmp"))
 }
 
 fn now() -> u64 {
@@ -269,6 +283,18 @@ mod tests {
         std::fs::write(&path, b"not json").expect("the entry is written");
         assert!(load(900).await.is_none());
         std::fs::remove_dir_all(&cache.directory).expect("the scratch directory is removed");
+    }
+
+    #[test]
+    fn only_files_named_like_entries_are_swept() {
+        let digest = "a".repeat(64);
+        assert!(is_an_entry(&format!("{digest}.json")));
+        assert!(is_an_entry(&format!("{digest}.4242.tmp")));
+        assert!(!is_an_entry(&format!("{digest}.txt")));
+        assert!(!is_an_entry(&format!("{}.json", "a".repeat(63))));
+        assert!(!is_an_entry(&format!("{}.json", "G".repeat(64))));
+        assert!(!is_an_entry("notes.json"));
+        assert!(!is_an_entry("README"));
     }
 
     #[tokio::test]
