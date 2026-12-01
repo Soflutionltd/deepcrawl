@@ -1,9 +1,12 @@
 // Requests to the local network: refused by default, at the first URL and at every redirect,
 // and allowed with DEEPCRAWL_ALLOW_PRIVATE=1. Only http and https are fetched, whatever the setting.
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { connect as tcpConnect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { after, before, test } from "node:test";
 import { call, connect, startSite } from "./helpers.mjs";
 import {
@@ -204,6 +207,9 @@ test("the browser's proxy applies the same checks to plain requests, tunnels and
     assert.equal(redirect.status, 301);
     assert.equal((await viaProxy(proxy.url, "http://10.0.0.1/admin")).status, 403);
 
+    // A failure that is not a refusal (here a closed port) closes the connection: no page is made up.
+    await assert.rejects(viaProxy(proxy.url, "http://127.0.0.1:1/"), /socket hang up|ECONNRESET/);
+
     assert.match(await tunnelStatus(proxy.url, "10.0.0.1:443"), /403/);
     assert.match(await tunnelStatus(proxy.url, "[::1]:443"), /403/);
     assert.match(await tunnelStatus(proxy.url, `127.0.0.1:${site.port}`), /200/);
@@ -289,5 +295,34 @@ test("with the setting, jsRender renders a local page through the proxy", async 
     assert.match(result.text, /made by script/);
   } finally {
     await scripted.close();
+  }
+});
+
+test("a rendered page cannot read a local file through an iframe, a script or a navigation", async (t) => {
+  let chromium;
+  try {
+    ({ chromium } = await import("playwright"));
+  } catch {
+    return t.skip("Playwright is not installed");
+  }
+  if (!existsSync(chromium.executablePath())) return t.skip("Playwright's Chromium is not installed");
+
+  const marker = join(tmpdir(), `deepcrawl-local-file-${process.pid}.html`);
+  writeFileSync(marker, "<html><body>LOCAL-FILE-CONTENT</body></html>");
+  const fileUrl = pathToFileURL(marker).href;
+  const hostile = await startSite({
+    "/": `<html><head><title>Hostile</title></head><body><main><p>visible</p><iframe src="${fileUrl}"></iframe>
+      <script>
+        fetch(${JSON.stringify(fileUrl)}).then((r) => r.text()).then((t) => document.querySelector("p").textContent += t).catch(() => {});
+        setTimeout(() => { location.href = ${JSON.stringify(fileUrl)}; }, 100);
+      </script></main></body></html>`,
+  });
+  try {
+    const result = await call(openClient, "deepcrawl_scrape", { url: `${hostile.origin}/`, jsRender: true, mainContentOnly: false });
+    assert.doesNotMatch(result.text, /LOCAL-FILE-CONTENT/);
+    assert.doesNotMatch(result.text, /\*\*URL:\*\* file:/);
+  } finally {
+    await hostile.close();
+    rmSync(marker, { force: true });
   }
 });

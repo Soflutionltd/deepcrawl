@@ -383,10 +383,18 @@ export function startGuardProxy(policy: NetworkPolicy, budget: ByteBudget): Prom
     const upstream = http.request(url, { method: clientRequest.method, headers, lookup: guardedLookup(policy), agent: false }, (upstreamResponse) => {
       clientResponse.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers);
       upstreamResponse.on("data", (chunk: Buffer) => count(chunk.length));
+      upstreamResponse.on("error", () => clientResponse.destroy());
       upstreamResponse.pipe(clientResponse);
     });
     upstream.on("socket", track);
-    upstream.on("error", (error) => reply(error instanceof RefusedError ? 403 : 502, refuse(url.href, error)));
+    // A refusal is answered, so that it can be reported; any other failure closes the connection,
+    // and the browser sees a network error instead of a page made up by the proxy.
+    upstream.on("error", (error) => {
+      if (error instanceof RefusedError) reply(403, refuse(url.href, error));
+      else clientResponse.destroy();
+    });
+    clientRequest.on("error", () => upstream.destroy());
+    clientResponse.on("error", () => upstream.destroy());
     clientResponse.on("close", () => upstream.destroy());
     clientRequest.pipe(upstream);
   });

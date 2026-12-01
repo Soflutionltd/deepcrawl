@@ -164,10 +164,12 @@ async function fetchWithPlaywright(url: string, op: Operation, timeoutMs = DEFAU
     const page = await context.newPage();
     const response = await page.goto(url, { waitUntil: "networkidle", timeout: timeoutMs });
     if (!response) return null;
-    const refusal = proxy.refusalFor(response.url());
-    if (refusal) throw new RefusedError(refusal);
     // Wait for dynamic content
     await page.waitForTimeout(1500);
+    // Refused at the first address, at a redirect, or where a script sent the page afterwards.
+    const refusal = proxy.refusalFor(response.url()) ?? proxy.refusalFor(page.url());
+    if (refusal) throw new RefusedError(refusal);
+    if (proxy.budgetExhausted()) throw op.budget.exhausted();
     const html = await page.content();
     if (Buffer.byteLength(html) > op.maxResponseBytes) {
       throw new ResponseTooLargeError(`Rendered page larger than ${op.maxResponseBytes} bytes (DEEPCRAWL_MAX_RESPONSE_BYTES): nothing kept.`);
