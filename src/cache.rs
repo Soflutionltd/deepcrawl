@@ -89,6 +89,7 @@ impl Cache {
             extracted: entry.extracted,
             // Only readings without a caveat are stored.
             caveat: None,
+            document: false,
         })
     }
 
@@ -220,6 +221,7 @@ mod tests {
                 images: vec!["https://example.org/a.png".to_owned()],
             },
             caveat: None,
+            document: false,
         }
     }
 

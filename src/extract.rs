@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use dom_smoothie::Readability;
-use dom_smoothie::dom_query::Document;
+use dom_smoothie::dom_query::{Document, Matcher};
 use html_to_markdown_rs::{
     CodeBlockStyle, ConversionOptions, HeadingStyle, PreprocessingPreset, convert,
 };
@@ -33,11 +33,100 @@ pub struct Extracted {
     pub images: Vec<String>,
 }
 
+/// The most selectors `includeTags` or `excludeTags` may hold.
+pub const MAX_TAGS: usize = 20;
+
+/// The parts of a page a caller wants kept, or left out, before the page is converted.
+pub struct Tags {
+    include: Option<Matcher>,
+    exclude: Option<Matcher>,
+}
+
+impl Tags {
+    /// Reads the selectors asked for, so that a mistake is reported before any page is
+    /// fetched. `None` when neither list holds anything.
+    pub fn parse(include: &[String], exclude: &[String]) -> Result<Option<Self>, String> {
+        let tags = Self {
+            include: matcher("includeTags", include)?,
+            exclude: matcher("excludeTags", exclude)?,
+        };
+        Ok((tags.include.is_some() || tags.exclude.is_some()).then_some(tags))
+    }
+
+    /// True when the caller said which parts are the content: no article is then looked for.
+    pub fn names_the_content(&self) -> bool {
+        self.include.is_some()
+    }
+
+    /// The page without what is excluded and, when parts are asked for, with those parts
+    /// alone as its body, in the order of the page.
+    pub fn apply(&self, html: &str) -> Result<String, String> {
+        let document = Document::from(html);
+        if let Some(exclude) = &self.exclude {
+            document.select_matcher(exclude).remove();
+        }
+        if let Some(include) = &self.include {
+            // Only what the page shows: its title and its base address stay where they are.
+            let selection = document.select("body").select_matcher(include);
+            let chosen: HashSet<_> = selection.nodes().iter().map(|node| node.id).collect();
+            // A part inside another part that is kept is already there.
+            let kept: String = selection
+                .nodes()
+                .iter()
+                .filter(|node| {
+                    !node
+                        .ancestors(None)
+                        .iter()
+                        .any(|ancestor| chosen.contains(&ancestor.id))
+                })
+                .map(|node| node.html().to_string())
+                .collect();
+            if kept.is_empty() {
+                return Err("includeTags matched nothing in the body of the page".to_owned());
+            }
+            document.select("body").set_html(kept);
+        }
+        Ok(document.html().to_string())
+    }
+}
+
+/// One matcher for a list of CSS selectors, each checked on its own to name the wrong one.
+fn matcher(name: &str, selectors: &[String]) -> Result<Option<Matcher>, String> {
+    if selectors.len() > MAX_TAGS {
+        return Err(format!(
+            "{name} holds {} selectors, more than the {MAX_TAGS} one call takes",
+            selectors.len()
+        ));
+    }
+    for selector in selectors {
+        if selector.trim().is_empty() || Matcher::new(selector.trim()).is_err() {
+            return Err(format!("{name}: \"{selector}\" is not valid CSS"));
+        }
+    }
+    if selectors.is_empty() {
+        return Ok(None);
+    }
+    let all: Vec<&str> = selectors.iter().map(|selector| selector.trim()).collect();
+    Matcher::new(&all.join(", "))
+        .map(Some)
+        .map_err(|_| format!("{name} is not valid CSS"))
+}
+
 pub fn extract(
     html: &str,
     page_url: &Url,
     options: ExtractOptions,
 ) -> Result<Extracted, ExtractError> {
+    extract_with_html(html, page_url, options).map(|(extracted, _html)| extracted)
+}
+
+/// Like [`extract`], and also returns the cleaned HTML the markdown was made from:
+/// the article when the page has one and it was asked for, the whole page otherwise.
+pub fn extract_with_html(
+    html: &str,
+    page_url: &Url,
+    options: ExtractOptions,
+) -> Result<(Extracted, String), ExtractError> {
     let document = Document::from(html);
 
     let title = first_non_empty([
@@ -110,23 +199,20 @@ pub fn extract(
 
     let full_html = document.html().to_string();
     let whole_page = to_markdown(&full_html, options.main_content_only)?;
-    let markdown = if options.main_content_only {
+    let article = if options.main_content_only {
         match main_content(&full_html, page_url) {
             Some(article_html) => {
                 let article = to_markdown(&article_html, true)?;
-                if is_the_main_content(&article, &whole_page) {
-                    article
-                } else {
-                    whole_page
-                }
+                is_the_main_content(&article, &whole_page).then_some((article, article_html))
             }
-            None => whole_page,
+            None => None,
         }
     } else {
-        whole_page
+        None
     };
+    let (markdown, cleaned) = article.unwrap_or((whole_page, full_html));
 
-    Ok(Extracted {
+    let extracted = Extracted {
         title,
         description,
         markdown,
@@ -140,7 +226,8 @@ pub fn extract(
         } else {
             Vec::new()
         },
-    })
+    };
+    Ok((extracted, cleaned))
 }
 
 /// The article of the page, when the page reads as an article.
@@ -547,5 +634,100 @@ mod tests {
             collapse_blank_lines("one  \n\n\n\ntwo\n\n\nthree\n"),
             "one\n\ntwo\n\nthree"
         );
+    }
+
+    const PARTS: &str = r#"<html><head><title>Shop</title></head><body>
+        <nav class="menu"><a href="/">Home</a></nav>
+        <main><section class="product"><h2>Lamp</h2><p class="price">12 €</p>
+            <div class="ad">Buy more</div></section>
+        <section class="product"><h2>Chair</h2><p class="price">40 €</p></section></main>
+        <footer>Legal</footer></body></html>"#;
+
+    fn selectors(list: &[&str]) -> Vec<String> {
+        list.iter().map(|selector| (*selector).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_the_parts_asked_for_are_kept_without_what_is_excluded() {
+        let tags = Tags::parse(&selectors(&[".product", ".price"]), &selectors(&[".ad"]))
+            .expect("valid selectors")
+            .expect("some tags");
+        assert!(tags.names_the_content());
+        let filtered = tags.apply(PARTS).expect("parts found");
+        let page = Url::parse("https://example.org/shop").expect("an address");
+        let options = ExtractOptions {
+            main_content_only: false,
+            include_links: true,
+            include_images: false,
+        };
+        let (extracted, html) = extract_with_html(&filtered, &page, options).expect("a page");
+        assert_eq!(extracted.title, "Shop");
+        // A price inside a product that is kept is not written twice.
+        assert_eq!(extracted.markdown, "## Lamp\n\n12 €\n\n## Chair\n\n40 €");
+        assert!(extracted.links.is_empty());
+        assert!(html.contains("<h2>Chair</h2>") && !html.contains("Legal"));
+    }
+
+    #[test]
+    fn excluding_alone_keeps_the_rest_of_the_page() {
+        let tags = Tags::parse(&[], &selectors(&["nav", "footer", ".ad"]))
+            .expect("valid selectors")
+            .expect("some tags");
+        assert!(!tags.names_the_content());
+        let filtered = tags.apply(PARTS).expect("a page");
+        assert!(filtered.contains("Lamp") && filtered.contains("<title>Shop</title>"));
+        assert!(!filtered.contains("Home") && !filtered.contains("Legal"));
+        assert!(!filtered.contains("Buy more"));
+    }
+
+    #[test]
+    fn selectors_are_checked_before_any_page_is_read() {
+        assert!(Tags::parse(&[], &[]).expect("nothing asked").is_none());
+        assert_eq!(
+            Tags::parse(&selectors(&["main", "p["]), &[]).err(),
+            Some("includeTags: \"p[\" is not valid CSS".to_owned())
+        );
+        assert_eq!(
+            Tags::parse(&[], &selectors(&[" "])).err(),
+            Some("excludeTags: \" \" is not valid CSS".to_owned())
+        );
+        assert!(Tags::parse(&vec!["p".to_owned(); MAX_TAGS + 1], &[]).is_err());
+        let absent = Tags::parse(&selectors(&[".missing"]), &[])
+            .expect("valid selectors")
+            .expect("some tags");
+        assert_eq!(
+            absent.apply(PARTS),
+            Err("includeTags matched nothing in the body of the page".to_owned())
+        );
+        // What the page declares about itself is not a part of its content.
+        for outside in ["head", "title", "html", "body"] {
+            let tags = Tags::parse(&selectors(&[outside]), &[])
+                .expect("valid selectors")
+                .expect("some tags");
+            assert!(tags.apply(PARTS).is_err(), "{outside}");
+        }
+        let everything = Tags::parse(&selectors(&["*"]), &[])
+            .expect("valid selectors")
+            .expect("some tags");
+        let kept = everything.apply(PARTS).expect("parts found");
+        assert_eq!(kept.matches("<title>").count(), 1, "{kept}");
+    }
+
+    #[test]
+    fn the_html_given_is_the_one_the_markdown_was_made_from() {
+        let page = Url::parse("https://example.org/a/").expect("an address");
+        let options = ExtractOptions {
+            main_content_only: false,
+            include_links: false,
+            include_images: false,
+        };
+        let (extracted, html) = extract_with_html(
+            r#"<html><body><script>track()</script><p>Read <a href="b">more</a></p></body></html>"#,
+            &page,
+            options,
+        )
+        .expect("a page");
+        assert_eq!(extracted.markdown, "Read [more](https://example.org/a/b)");
+        assert!(html.contains(r#"href="https://example.org/a/b""#) && !html.contains("track"));
     }
 }

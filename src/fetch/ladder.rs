@@ -80,6 +80,8 @@ pub struct Reading {
     /// Why what was read may not be the real content of the page, when there is a doubt.
     /// `None` for a page an engine read in full, or that two engines agree is short.
     pub caveat: Option<String>,
+    /// True for a document read as text, a PDF: there is no HTML of it to give or to filter.
+    pub document: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -321,6 +323,7 @@ impl Ladder {
                 engine: page.engine,
                 extracted,
                 caveat: None,
+                document: false,
             };
             match judge_page(&reading.extracted.title, &reading.extracted.markdown) {
                 Quality::Full => return Ok((reading, page.html)),
@@ -419,6 +422,7 @@ impl Ladder {
             engine: visit.page.engine,
             extracted,
             caveat: None,
+            document: false,
         };
         Ok((reading, visit.screenshot))
     }
@@ -466,6 +470,7 @@ impl Ladder {
                 images: Vec::new(),
             },
             caveat: None,
+            document: true,
         };
         Ok((reading, html))
     }
@@ -524,6 +529,7 @@ mod tests {
                 images: Vec::new(),
             },
             caveat: None,
+            document: false,
         }
     }
 
