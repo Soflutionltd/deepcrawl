@@ -53,6 +53,8 @@ pub const DEFAULT_HEIGHT: u32 = 900;
 /// The tallest image a screenshot of a whole page may be: beyond it, hosts refuse the image.
 pub const MAX_SHOT_HEIGHT: u32 = 8000;
 const JPEG_QUALITY: i64 = 85;
+/// How long Chrome has to answer a request that takes it no time: its first one, and the one to close.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// A visit with actions takes longer than a read: each click may load a page.
 const VISIT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long `Action::WaitFor` looks for its element.
@@ -318,38 +320,41 @@ impl Session {
         // The handler drives every exchange with Chrome. A message it cannot decode
         // (a CDP event newer than the library) is not a reason to stop driving.
         let events = tokio::spawn(async move { while handler.next().await.is_some() {} });
-        // A click must never write a file on this machine.
-        let refused = browser
-            .execute(SetDownloadBehaviorParams::new(
-                SetDownloadBehaviorBehavior::Deny,
-            ))
-            .await;
-        if let Err(error) = refused {
-            let mut browser = browser;
-            if browser.close().await.is_err() {
-                browser.kill().await;
-            }
-            let _exit = browser.wait().await;
-            events.abort();
-            let _removed = tokio::fs::remove_dir_all(&profile).await;
-            return Err(EngineError::Unavailable(format!(
-                "Chrome would not refuse downloads: {error}"
-            )));
-        }
-        Ok(Self {
+        let session = Self {
             browser,
             events,
             profile,
-        })
+        };
+        // A click must never write a file on this machine. This is also the first thing
+        // Chrome is asked: one that started but does not answer is found out here.
+        let refused = tokio::time::timeout(
+            ANSWER_TIMEOUT,
+            session.browser.execute(SetDownloadBehaviorParams::new(
+                SetDownloadBehaviorBehavior::Deny,
+            )),
+        )
+        .await;
+        let trouble = match refused {
+            Ok(Ok(_)) => return Ok(session),
+            Ok(Err(error)) => format!("Chrome would not refuse downloads: {error}"),
+            Err(_) => format!(
+                "Chrome started but gave no answer within {} s; a sandbox around this server may keep Chrome from running",
+                ANSWER_TIMEOUT.as_secs()
+            ),
+        };
+        session.close().await;
+        Err(EngineError::Unavailable(trouble))
     }
 
     async fn close(mut self) {
         // Closing is best effort: if Chrome already died there is nothing left to
-        // close, and `kill` below covers a Chrome that does not answer.
-        if self.browser.close().await.is_err() {
+        // close, and `kill` below covers a Chrome that does not answer, or not in time.
+        let closed = tokio::time::timeout(ANSWER_TIMEOUT, self.browser.close()).await;
+        if !matches!(closed, Ok(Ok(_))) {
             self.browser.kill().await;
         }
-        let _exit = self.browser.wait().await;
+        // Killed, Chrome is gone at once; a process that still does not exit is left to the system.
+        let _exit = tokio::time::timeout(ANSWER_TIMEOUT, self.browser.wait()).await;
         self.events.abort();
         let _removed = tokio::fs::remove_dir_all(&self.profile).await;
     }
