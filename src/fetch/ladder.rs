@@ -166,7 +166,7 @@ impl Ladder {
         Ok(Self {
             policy,
             http: HttpFetcher::new(policy)?,
-            moli: MoliFetcher::embedded(),
+            moli: MoliFetcher::embedded(policy),
             chrome: Some(ChromeFetcher::new(policy)),
         })
     }

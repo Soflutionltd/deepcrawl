@@ -11,13 +11,31 @@ use std::time::Duration;
 
 use clap::Parser;
 use moli::app::ServeTransport;
-use moli::cli::{Cli, normalize_args_for_compat};
+use moli::cli::{Cli, Commands, normalize_args_for_compat};
 use serde::Deserialize;
 use tokio::process::Command;
 use url::Url;
 
 use super::{Engine, EngineError, FetchedPage};
-use crate::guard::GuardError;
+use crate::guard::{AddressPolicy, GuardError, check_host, check_url};
+
+/// The only variables of the server's environment the engine is started with. Everything
+/// else is withheld: Moli reads proxy settings and many options of its own from the
+/// environment, and a proxy resolves names itself, out of reach of the address policy.
+const PASSED_ENVIRONMENT: [&str; 12] = [
+    "HOME",
+    "PATH",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "USER",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+];
 
 /// First argument that makes this executable run as the Moli engine instead of the server.
 pub const ENGINE_ARGUMENT: &str = "--moli-engine";
@@ -35,13 +53,24 @@ struct MoliOutput {
 #[derive(Debug, Clone)]
 pub struct MoliFetcher {
     executable: PathBuf,
+    policy: AddressPolicy,
 }
 
 /// Runs the Moli engine with the arguments that followed [`ENGINE_ARGUMENT`], as the
 /// `moli` command line would, and returns the exit code it would have ended with.
 pub fn run_engine(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     let command_line = std::iter::once(OsString::from("moli")).chain(arguments);
-    let cli = Cli::parse_from(normalize_args_for_compat(command_line));
+    let mut cli = Cli::parse_from(normalize_args_for_compat(command_line));
+    // Engine mode exists to read one page. Moli's other commands, a debugging server and
+    // an importer of browser cookies, are not offered through this executable.
+    let Commands::Fetch(fetch) = &mut cli.command else {
+        eprintln!(
+            "Error: engine mode only reads pages\nReason: only the fetch command is available"
+        );
+        return ExitCode::from(2);
+    };
+    // Whatever the caller passed, a page read here never reaches a private address.
+    fetch.common.block_private_networks = true;
     let threads = moli::runtime_thread_budget::tokio_runtime_thread_budget();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
@@ -67,17 +96,24 @@ pub fn run_engine(arguments: impl Iterator<Item = OsString>) -> ExitCode {
 
 impl MoliFetcher {
     /// The engine inside this very executable. `None` when the program cannot tell where it is.
-    pub fn embedded() -> Option<Self> {
+    pub fn embedded(policy: AddressPolicy) -> Option<Self> {
         // A test binary has no engine mode: started with the argument, it would run its tests.
         if cfg!(test) {
             return None;
         }
         let executable = std::env::current_exe().ok()?;
-        Some(Self { executable })
+        Some(Self { executable, policy })
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, EngineError> {
-        let run = Command::new(&self.executable)
+        let mut engine = Command::new(&self.executable);
+        engine.env_clear();
+        for name in PASSED_ENVIRONMENT {
+            if let Some(value) = std::env::var_os(name) {
+                engine.env(name, value);
+            }
+        }
+        let run = engine
             .args([
                 ENGINE_ARGUMENT,
                 "fetch",
@@ -113,6 +149,10 @@ impl MoliFetcher {
         }
         let final_url =
             Url::parse(&page.final_url).map_err(|_| GuardError::Invalid(page.final_url.clone()))?;
+        // Moli's own list of private ranges is shorter than ours: where the page ended up
+        // after its redirects is judged by our policy before its content is handed over.
+        check_url(&final_url, self.policy)?;
+        check_host(&final_url, self.policy).await?;
         Ok(FetchedPage {
             html: page.html,
             final_url,
