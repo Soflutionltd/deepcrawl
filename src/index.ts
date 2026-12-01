@@ -17,7 +17,6 @@ import { localPathForUrl, prepareOutputDir, writeInside } from "./files.js";
 import { z } from "zod";
 import * as cheerio from "cheerio";
 import TurndownService from "turndown";
-import { existsSync } from "fs";
 import { join, extname } from "path";
 import { URL } from "url";
 import { homedir } from "os";
@@ -298,6 +297,25 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
   const failedPages: string[] = [];
   const failedAssets: string[] = [];
   let pagesCloned = 0;
+
+  // Saves one asset under `dir` (once per URL) and returns its local path, or null when it could not be saved.
+  const saveAsset = async (dir: string, assetUrl: string, isStylesheet = false): Promise<string | null> => {
+    if (!assetPaths.has(assetUrl)) {
+      assetPaths.set(assetUrl, null);
+      try {
+        const data = await fetchBinary(assetUrl);
+        const localPath = localPathForUrl(assetUrl);
+        writeInside(dir, localPath, data);
+        totalBytes += data.length;
+        files.push(localPath);
+        assetPaths.set(assetUrl, localPath);
+        if (isStylesheet) await downloadCssAssets(assetUrl, data.toString("utf8"), (referenced) => saveAsset(dir, referenced));
+      } catch (error) {
+        failedAssets.push(`${assetUrl}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return assetPaths.get(assetUrl) ?? null;
+  };
   let totalBytes = 0;
   
   // Checked before any request; created, with its marker, once the first page has answered.
@@ -332,12 +350,12 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
     const $ = cheerio.load(page.html);
     
     // Collect all asset URLs
-    const assets: { el: cheerio.Cheerio<any>; attr: string; url: string }[] = [];
+    const assets: { el: cheerio.Cheerio<any>; attr: string; url: string; stylesheet?: boolean }[] = [];
     
     // CSS
     $("link[rel='stylesheet'][href]").each(function() {
       const href = $(this).attr("href");
-      if (href) { try { assets.push({ el: $(this), attr: "href", url: new URL(href, page.finalUrl).href }); } catch {} }
+      if (href) { try { assets.push({ el: $(this), attr: "href", url: new URL(href, page.finalUrl).href, stylesheet: true }); } catch {} }
     });
     
     // JS
@@ -377,23 +395,22 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
     // Download assets and rewrite URLs
     for (const asset of assets) {
       if (!/^https?:/i.test(asset.url)) continue; // data: and other inline sources are not files to fetch
-      if (!assetPaths.has(asset.url)) {
-        assetPaths.set(asset.url, null);
-        try {
-          const data = await fetchBinary(asset.url);
-          const localPath = localPathForUrl(asset.url);
-          writeInside(root, localPath, data);
-          totalBytes += data.length;
-          files.push(localPath);
-          assetPaths.set(asset.url, localPath);
-        } catch (error) {
-          failedAssets.push(`${asset.url}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-
       // Rewrite URL in HTML
-      const localPath = assetPaths.get(asset.url);
+      const localPath = await saveAsset(root, asset.url, asset.stylesheet);
       if (localPath) asset.el.attr(asset.attr, localPath);
+    }
+
+    // Background images in inline styles
+    for (const el of $("[style*='url(']").toArray()) {
+      let style = $(el).attr("style") || "";
+      for (const [, reference] of [...style.matchAll(/url\(['"]?(.*?)['"]?\)/g)]) {
+        let assetUrl: string;
+        try { assetUrl = new URL(reference!, page.finalUrl).href; } catch { continue; }
+        if (!/^https?:/i.test(assetUrl)) continue;
+        const localPath = await saveAsset(root, assetUrl);
+        if (localPath) style = style.replace(reference!, localPath);
+      }
+      $(el).attr("style", style);
     }
 
     // Save HTML
@@ -561,24 +578,16 @@ async function mapSite(url: string, options: { maxUrls?: number } = {}): Promise
 
 // ─── CSS Asset Extraction from stylesheets ───────────────────────────
 
-async function downloadCssAssets(cssUrl: string, cssContent: string, root: string): Promise<number> {
-  let count = 0;
-  // Find url() references in CSS (fonts, images, etc.)
+async function downloadCssAssets(cssUrl: string, cssContent: string, save: (assetUrl: string) => Promise<unknown>): Promise<void> {
+  // Find url() references in CSS (fonts, images, imported stylesheets)
   const urlMatches = cssContent.match(/url\(['"]?([^'")\s]+)['"]?\)/g) || [];
   for (const match of urlMatches) {
     const assetPath = match.replace(/url\(['"]?/, "").replace(/['"]?\)/, "");
-    if (assetPath.startsWith("data:")) continue; // Skip data URIs
-    try {
-      const assetUrl = new URL(assetPath, cssUrl).href;
-      const localPath = localPathForUrl(assetUrl);
-      if (!existsSync(join(root, localPath))) {
-        const data = await fetchBinary(assetUrl);
-        writeInside(root, localPath, data);
-        count++;
-      }
-    } catch {}
+    if (assetPath.startsWith("data:") || assetPath.startsWith("#")) continue; // Skip data URIs and in-document references
+    let assetUrl: string;
+    try { assetUrl = new URL(assetPath, cssUrl).href; } catch { continue; }
+    if (/^https?:/i.test(assetUrl)) await save(assetUrl);
   }
-  return count;
 }
 
 // ─── MCP Server ──────────────────────────────────────────────────────
