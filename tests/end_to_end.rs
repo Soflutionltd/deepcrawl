@@ -9,7 +9,7 @@ use serde_json::json;
 use support::{Client, SERVER};
 
 #[test]
-fn the_server_introduces_itself_and_lists_its_six_tools() {
+fn the_server_introduces_itself_and_lists_its_seven_tools() {
     let mut client = Client::start();
     let listed = client.request("tools/list", json!({}));
     let mut names: Vec<&str> = listed["result"]["tools"]
@@ -25,18 +25,19 @@ fn the_server_introduces_itself_and_lists_its_six_tools() {
             "deepcrawl_clone",
             "deepcrawl_crawl",
             "deepcrawl_extract",
+            "deepcrawl_interact",
             "deepcrawl_map",
             "deepcrawl_scrape",
             "deepcrawl_screenshot"
         ]
     );
-    // Only the clone writes: a host shows the others as safe to call.
+    // The clone writes files and interact acts on pages: a host shows the others as safe to call.
     for tool in listed["result"]["tools"]
         .as_array()
         .expect("the tools are listed")
     {
         let read_only = tool["annotations"]["readOnlyHint"].as_bool();
-        let expected = tool["name"] != "deepcrawl_clone";
+        let expected = tool["name"] != "deepcrawl_clone" && tool["name"] != "deepcrawl_interact";
         assert_eq!(read_only, Some(expected), "{}", tool["name"]);
     }
 }
@@ -65,6 +66,10 @@ fn every_tool_refuses_an_address_of_this_machine() {
         (
             "deepcrawl_extract",
             json!({ "url": "http://192.168.0.10/", "selectors": { "title": "h1" } }),
+        ),
+        (
+            "deepcrawl_interact",
+            json!({ "url": "http://127.0.0.1:9/", "actions": [{ "click": "button" }] }),
         ),
         (
             "deepcrawl_screenshot",
@@ -148,6 +153,49 @@ fn a_selector_that_is_not_css_is_refused_before_the_page_is_asked_for() {
         answer.text,
         "Erreur: the selector of \"price\" is not valid CSS: div >> span"
     );
+}
+
+#[test]
+fn actions_that_cannot_be_done_as_written_are_refused_before_a_page_is_opened() {
+    let mut client = Client::start();
+    let page = "https://example.org/";
+    for (actions, said) in [
+        (
+            json!([]),
+            "actions must hold between 1 and 20 actions, got 0",
+        ),
+        (
+            json!([{ "click": "a", "wait": 100 }]),
+            "action 1: exactly one of click, type, press, scroll, wait and waitFor is expected",
+        ),
+        (
+            json!([{ "click": "a" }, { "type": "input" }]),
+            "action 2: type needs the text to type, in text",
+        ),
+        (
+            json!([{ "click": "div >> a" }]),
+            "action 1: \"div >> a\" is not valid CSS",
+        ),
+        (
+            json!([{ "press": "F5" }]),
+            "action 1: \"F5\" is not a key that can be pressed",
+        ),
+        (
+            json!([{ "wait": 60000 }]),
+            "action 1: wait must be between 1 and 10000 milliseconds",
+        ),
+        (
+            json!([{ "click": "a", "text": "x" }]),
+            "action 1: text only goes with type",
+        ),
+    ] {
+        let answer = client.call(
+            "deepcrawl_interact",
+            json!({ "url": page, "actions": actions }),
+        );
+        assert!(answer.is_error, "{actions}: {}", answer.text);
+        assert!(answer.text.contains(said), "{actions}: {}", answer.text);
+    }
 }
 
 /// The server recognises a refusal of the engine by this sentence of Moli's. If a new

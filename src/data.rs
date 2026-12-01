@@ -90,6 +90,11 @@ pub fn parse_fields(asked: &BTreeMap<String, String>) -> Result<Vec<Field>, Fiel
         .collect()
 }
 
+/// True when the text is a CSS selector the pages can be searched with.
+pub fn is_a_selector(selector: &str) -> bool {
+    Matcher::new(selector).is_ok()
+}
+
 /// Splits `selector@attribute`. An `@` inside brackets or quotes belongs to the selector.
 fn split_attribute(raw: &str) -> (&str, Option<&str>) {
     let Some(at) = raw.rfind('@') else {

@@ -4,7 +4,7 @@
 
 use url::Url;
 
-use super::chrome::{ChromeFetcher, Screenshot, Shot};
+use super::chrome::{Action, ChromeFetcher, Screenshot, Shot};
 use super::http::{ClientError, Fetched, HttpFetcher};
 use super::moli::MoliFetcher;
 use super::{Engine, EngineError};
@@ -370,6 +370,40 @@ impl Ladder {
                 attempts: format!("{}: {error}", Engine::Chrome),
             }),
         }
+    }
+
+    /// The page as it is once Chrome did the actions on it, and its image when asked for.
+    pub async fn interact(
+        &self,
+        raw_url: &str,
+        actions: &[Action],
+        options: ExtractOptions,
+        shot: Option<Shot>,
+    ) -> Result<(Reading, Option<Screenshot>), ReadError> {
+        let url = parse_url(raw_url, self.policy)?;
+        check_host(&url, self.policy).await?;
+        let unreadable = |reason: String| ReadError::Unreadable {
+            url: url.clone().into(),
+            attempts: format!("{}: {reason}", Engine::Chrome),
+        };
+        let visited = match &self.chrome {
+            Some(chrome) => chrome.interact(&url, actions, shot).await,
+            None => Err(EngineError::Unavailable("turned off".to_owned())),
+        };
+        let visit = match visited {
+            Ok(visit) => visit,
+            Err(EngineError::Guard(refusal)) => return Err(refusal.into()),
+            Err(error) => return Err(unreadable(error.to_string())),
+        };
+        let extracted = extract(&visit.page.html, &visit.page.final_url, options)
+            .map_err(|error| unreadable(error.to_string()))?;
+        let reading = Reading {
+            page_url: visit.page.final_url,
+            engine: visit.page.engine,
+            extracted,
+            caveat: None,
+        };
+        Ok((reading, visit.screenshot))
     }
 
     async fn fetch_with(&self, engine: Engine, url: &Url) -> Result<Fetched, EngineError> {

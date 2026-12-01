@@ -5,8 +5,10 @@
 //! its own throwaway profile, so it shares nothing with the user's browser.
 //!
 //! It is also the only engine that can show a page: screenshots are taken here.
+//! And the only one that can act on a page before reading it: click, type, scroll, wait.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -20,6 +22,7 @@ use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, Viewport,
 };
+use chromiumoxide::element::Element;
 use chromiumoxide::page::Page;
 use futures::StreamExt;
 use tokio::sync::Mutex;
@@ -44,6 +47,60 @@ pub const DEFAULT_HEIGHT: u32 = 900;
 /// The tallest image a screenshot of a whole page may be: beyond it, hosts refuse the image.
 pub const MAX_SHOT_HEIGHT: u32 = 8000;
 const JPEG_QUALITY: i64 = 85;
+/// A visit with actions takes longer than a read: each click may load a page.
+const VISIT_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long `Action::WaitFor` looks for its element.
+const WAIT_FOR_LIMIT: Duration = Duration::from_secs(10);
+const SCROLL_TO_BOTTOM: &str = "window.scrollTo(0, document.documentElement.scrollHeight)";
+/// Fields no text is typed into: what goes there is a secret of the user, never the
+/// business of a page reader.
+const SECRET_FIELD: &str = "function() { \
+    const type = (this.getAttribute('type') || '').toLowerCase(); \
+    const autocomplete = (this.getAttribute('autocomplete') || '').toLowerCase(); \
+    return type === 'password' || autocomplete.startsWith('cc-') \
+        || autocomplete.includes('password') || autocomplete === 'one-time-code'; }";
+
+/// One thing done on a page before it is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Clicks the first element the selector matches.
+    Click(String),
+    /// Types the text into the first element the selector matches.
+    Type {
+        selector: String,
+        text: String,
+    },
+    /// Presses a key in the element last clicked or typed into, the page otherwise.
+    Press(String),
+    /// Scrolls the first element the selector matches into view.
+    ScrollTo(String),
+    ScrollToBottom,
+    Wait(Duration),
+    /// Waits until an element matches the selector, [`WAIT_FOR_LIMIT`] at most.
+    WaitFor(String),
+}
+
+/// How an action is named in an error. The text typed is left out: it is the caller's.
+impl fmt::Display for Action {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Click(selector) => write!(formatter, "click \"{selector}\""),
+            Self::Type { selector, .. } => write!(formatter, "type into \"{selector}\""),
+            Self::Press(key) => write!(formatter, "press {key}"),
+            Self::ScrollTo(selector) => write!(formatter, "scroll to \"{selector}\""),
+            Self::ScrollToBottom => formatter.write_str("scroll to the bottom"),
+            Self::Wait(time) => write!(formatter, "wait {} ms", time.as_millis()),
+            Self::WaitFor(selector) => write!(formatter, "wait for \"{selector}\""),
+        }
+    }
+}
+
+/// A page after the actions asked for, and what it looks like when that was asked too.
+#[derive(Debug, Clone)]
+pub struct Visit {
+    pub page: FetchedPage,
+    pub screenshot: Option<Screenshot>,
+}
 
 /// The image format of a screenshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,21 +168,42 @@ impl ChromeFetcher {
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, EngineError> {
         let policy = self.policy;
         let proxy = self.proxy.as_ref();
-        self.with_page(async |page| read_page(page, url, policy, proxy).await)
-            .await
+        self.with_page(PAGE_TIMEOUT, async |page| {
+            read_page(page, url, policy, proxy).await
+        })
+        .await
+    }
+
+    /// Opens the page, does the actions in order, then reads what the page has become.
+    /// The first action that fails stops the visit, and nothing is returned.
+    pub async fn interact(
+        &self,
+        url: &Url,
+        actions: &[Action],
+        shot: Option<Shot>,
+    ) -> Result<Visit, EngineError> {
+        let policy = self.policy;
+        let proxy = self.proxy.as_ref();
+        self.with_page(VISIT_TIMEOUT, async |page| {
+            visit_page(page, url, policy, proxy, actions, shot).await
+        })
+        .await
     }
 
     /// Displays the page and returns what it looks like.
     pub async fn screenshot(&self, url: &Url, shot: Shot) -> Result<Screenshot, EngineError> {
         let policy = self.policy;
         let proxy = self.proxy.as_ref();
-        self.with_page(async |page| capture_page(page, url, policy, proxy, shot).await)
-            .await
+        self.with_page(PAGE_TIMEOUT, async |page| {
+            capture_page(page, url, policy, proxy, shot).await
+        })
+        .await
     }
 
     /// Runs one job in a fresh tab of the Chrome of this server, started if need be.
     async fn with_page<T>(
         &self,
+        limit: Duration,
         job: impl AsyncFnOnce(&Page) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
         let mut slot = self.session.lock().await;
@@ -133,15 +211,13 @@ impl ChromeFetcher {
             Some(session) => session,
             None => Session::launch(self.proxy.as_ref()).await?,
         };
-        let outcome = match tokio::time::timeout(
-            PAGE_TIMEOUT,
-            in_gated_tab(&session.browser, self.policy, job),
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(_) => Err(EngineError::Timeout(PAGE_TIMEOUT.as_secs())),
-        };
+        let outcome =
+            match tokio::time::timeout(limit, in_gated_tab(&session.browser, self.policy, job))
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => Err(EngineError::Timeout(limit.as_secs())),
+            };
         // A Chrome that failed or hung is not trusted with the next page.
         match &outcome {
             Ok(_) | Err(EngineError::Guard(_)) | Err(EngineError::Empty) => *slot = Some(session),
@@ -244,7 +320,136 @@ async fn capture_page(
     // Before the page loads, so that it is laid out once, at the width asked for.
     resize(page, shot.width, shot.height).await?;
     let final_url = open(page, url, policy, proxy).await?;
+    shoot(page, shot, final_url).await
+}
 
+async fn visit_page(
+    page: &Page,
+    url: &Url,
+    policy: AddressPolicy,
+    proxy: Option<&Proxy>,
+    actions: &[Action],
+    shot: Option<Shot>,
+) -> Result<Visit, EngineError> {
+    if let Some(shot) = shot {
+        resize(page, shot.width, shot.height).await?;
+    }
+    open(page, url, policy, proxy).await?;
+
+    let mut focused: Option<Element> = None;
+    for (index, action) in actions.iter().enumerate() {
+        perform(page, action, &mut focused)
+            .await
+            .map_err(|reason| {
+                EngineError::Failed(format!("action {} ({action}) failed: {reason}", index + 1))
+            })?;
+    }
+
+    // A click may have led anywhere: where the page is now is judged like a first address.
+    let final_url = landed(page, policy).await?;
+    let html = page.content().await.map_err(failed)?;
+    if html.trim().is_empty() {
+        return Err(EngineError::Empty);
+    }
+    let screenshot = match shot {
+        Some(shot) => Some(shoot(page, shot, final_url.clone()).await?),
+        None => None,
+    };
+    Ok(Visit {
+        page: FetchedPage {
+            html,
+            final_url,
+            engine: Engine::Chrome,
+        },
+        screenshot,
+    })
+}
+
+/// Does one action; the reason it could not be done is worded for the caller.
+async fn perform(
+    page: &Page,
+    action: &Action,
+    focused: &mut Option<Element>,
+) -> Result<(), String> {
+    let said = |error: chromiumoxide::error::CdpError| error.to_string();
+    match action {
+        Action::Click(selector) => {
+            let element = find(page, selector).await?;
+            element.scroll_into_view().await.map_err(said)?;
+            element.click().await.map_err(said)?;
+            settle(page).await;
+            *focused = Some(element);
+        }
+        Action::Type { selector, text } => {
+            let element = find(page, selector).await?;
+            let secret = element
+                .call_js_fn(SECRET_FIELD, false)
+                .await
+                .map_err(said)?
+                .result
+                .value
+                .and_then(|value| value.as_bool());
+            if secret != Some(false) {
+                return Err(
+                    "this is a password, payment or one-time-code field: deepcrawl does not type into those"
+                        .to_owned(),
+                );
+            }
+            element.scroll_into_view().await.map_err(said)?;
+            element.click().await.map_err(said)?;
+            element.type_str(text).await.map_err(said)?;
+            *focused = Some(element);
+        }
+        Action::Press(key) => {
+            let element = match focused.as_ref() {
+                Some(element) => element,
+                None => focused.insert(find(page, "body").await?),
+            };
+            element.press_key(key).await.map_err(said)?;
+            settle(page).await;
+        }
+        Action::ScrollTo(selector) => {
+            find(page, selector)
+                .await?
+                .scroll_into_view()
+                .await
+                .map_err(said)?;
+            settle(page).await;
+        }
+        Action::ScrollToBottom => {
+            page.evaluate(SCROLL_TO_BOTTOM).await.map_err(said)?;
+            settle(page).await;
+        }
+        Action::Wait(time) => tokio::time::sleep(*time).await,
+        Action::WaitFor(selector) => {
+            let looks = WAIT_FOR_LIMIT.as_millis() / SETTLE_INTERVAL.as_millis();
+            let mut found = false;
+            for _ in 0..looks {
+                if page.find_element(selector.as_str()).await.is_ok() {
+                    found = true;
+                    break;
+                }
+                tokio::time::sleep(SETTLE_INTERVAL).await;
+            }
+            if !found {
+                return Err(format!(
+                    "no element matched within {} s",
+                    WAIT_FOR_LIMIT.as_secs()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn find(page: &Page, selector: &str) -> Result<Element, String> {
+    page.find_element(selector)
+        .await
+        .map_err(|_| "no element matches on the page as it is now".to_owned())
+}
+
+/// Takes the image of a page that is already loaded.
+async fn shoot(page: &Page, shot: Shot, final_url: Url) -> Result<Screenshot, EngineError> {
     let (height, cut_from) = if shot.full_page {
         let height = page_height(page).await?.min(MAX_SHOT_HEIGHT);
         // A window as tall as the image: what the page only loads once in view gets loaded.
@@ -258,18 +463,20 @@ async fn capture_page(
         (shot.height, None)
     };
 
-    let mut capture = CaptureScreenshotParams::builder()
-        .format(match shot.format {
-            ShotFormat::Png => CaptureScreenshotFormat::Png,
-            ShotFormat::Jpeg => CaptureScreenshotFormat::Jpeg,
-        })
-        .clip(Viewport {
+    let mut capture = CaptureScreenshotParams::builder().format(match shot.format {
+        ShotFormat::Png => CaptureScreenshotFormat::Png,
+        ShotFormat::Jpeg => CaptureScreenshotFormat::Jpeg,
+    });
+    // The window as it stands, wherever the page was scrolled to; the whole page from its top.
+    if shot.full_page {
+        capture = capture.clip(Viewport {
             x: 0.0,
             y: 0.0,
             width: f64::from(shot.width),
             height: f64::from(height),
             scale: 1.0,
         });
+    }
     if shot.format == ShotFormat::Jpeg {
         capture = capture.quality(JPEG_QUALITY);
     }
@@ -330,7 +537,11 @@ async fn open(
     page.set_user_agent(agent).await.map_err(failed)?;
     page.goto(url.as_str()).await.map_err(failed)?;
     settle(page).await;
+    landed(page, policy).await
+}
 
+/// Where the tab is now, refused like any address when it is off limits.
+async fn landed(page: &Page, policy: AddressPolicy) -> Result<Url, EngineError> {
     let current = page.url().await.map_err(failed)?.unwrap_or_default();
     let final_url = Url::parse(&current).map_err(|_| GuardError::Invalid(current.clone()))?;
     check_url(&final_url, policy)?;
@@ -471,6 +682,67 @@ mod tests {
             "{}",
             page.html
         );
+    }
+
+    async fn visit(actions: &[Action]) -> Result<Visit, EngineError> {
+        let origin = crate::fetch::http::test_server::spawn().await;
+        let chrome = ChromeFetcher::new(AddressPolicy::PublicAndLoopback, None);
+        let page_url = Url::parse(&format!("{origin}/interactive")).expect("test address parses");
+        let visited = chrome.interact(&page_url, actions, None).await;
+        chrome.shutdown().await;
+        visited
+    }
+
+    #[tokio::test]
+    #[ignore = "starts the Chrome installed on this machine"]
+    async fn actions_are_done_in_order_and_the_page_they_leave_is_read() {
+        let visited = visit(&[
+            Action::Click("#more".to_owned()),
+            Action::WaitFor("#details".to_owned()),
+            Action::Type {
+                selector: "#search".to_owned(),
+                text: "mechanical keyboard".to_owned(),
+            },
+            Action::Press("Enter".to_owned()),
+            Action::ScrollToBottom,
+            Action::Wait(Duration::from_millis(50)),
+        ])
+        .await
+        .expect("every action can be done");
+        let html = visited.page.html;
+        assert!(html.contains("Shown after the click."), "{html}");
+        assert!(html.contains("Searched: mechanical keyboard"), "{html}");
+        assert!(visited.page.final_url.path().ends_with("/interactive"));
+    }
+
+    #[tokio::test]
+    #[ignore = "starts the Chrome installed on this machine"]
+    async fn an_action_that_cannot_be_done_stops_the_visit_and_says_which() {
+        let missing = visit(&[
+            Action::Click("#more".to_owned()),
+            Action::Click("#nowhere".to_owned()),
+        ])
+        .await
+        .expect_err("nothing matches the second selector");
+        assert_eq!(
+            missing.to_string(),
+            "action 2 (click \"#nowhere\") failed: no element matches on the page as it is now"
+        );
+
+        for field in ["#password", "#card", "#code"] {
+            let secret = visit(&[Action::Type {
+                selector: field.to_owned(),
+                text: "hunter2".to_owned(),
+            }])
+            .await
+            .expect_err("secret fields are never typed into");
+            let said = secret.to_string();
+            assert!(
+                said.ends_with("deepcrawl does not type into those"),
+                "{field}: {said}"
+            );
+            assert!(!said.contains("hunter2"), "{said}");
+        }
     }
 
     #[tokio::test]

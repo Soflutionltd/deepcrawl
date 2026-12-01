@@ -187,6 +187,18 @@ pub(crate) mod test_server {
     use tokio::net::TcpListener;
 
     pub const PAGE: &str = "<html><head><title>Local page</title></head><body><p>Hello from the test server.</p></body></html>";
+    /// A page whose content only appears once it is clicked and typed into.
+    const INTERACTIVE_PAGE: &str = r#"<html><head><title>Interactive</title></head><body>
+        <h1>Interactive page</h1>
+        <button id="more" onclick="document.getElementById('slot').innerHTML = '<p id=details>Shown after the click.</p>'">Show more</button>
+        <div id="slot"></div>
+        <input id="search" type="text" onkeydown="if (event.key === 'Enter') document.getElementById('found').textContent = 'Searched: ' + this.value">
+        <p id="found"></p>
+        <input id="password" type="password">
+        <input id="card" type="text" autocomplete="cc-number">
+        <input id="code" type="text" autocomplete="one-time-code">
+        <div style="height: 3000px"></div><p>Bottom of the page.</p>
+        </body></html>"#;
     /// Not valid text: a file must come out of a clone byte for byte.
     pub const LOGO_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd\x00";
 
@@ -400,6 +412,7 @@ pub(crate) mod test_server {
                             response("302 Found", "Location: http://10.0.0.1/\r\n", "")
                         }
                         "/blank" => response("200 OK", "", ""),
+                        "/interactive" => response("200 OK", "", INTERACTIVE_PAGE),
                         "/shell" => {
                             response("200 OK", "", "<html><head></head><body></body></html>")
                         }
