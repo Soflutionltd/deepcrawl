@@ -277,6 +277,8 @@ interface CloneResult {
   assetsDownloaded: number;
   totalSize: string;
   files: string[];
+  /** Why the clone ended before its queue was empty, when it did. */
+  stopped?: string;
 }
 
 async function clonePage(url: string, outputDir: string, options: { depth?: number; sameOriginOnly?: boolean; jsRender?: boolean } = {}): Promise<CloneResult> {
@@ -296,9 +298,16 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
   // Queue of pages to process: [url, currentDepth]
   const queue: [string, number][] = [[url, 0]];
   
+  let stopped: string | undefined;
+
   while (queue.length > 0) {
     const [pageUrl, currentDepth] = queue.shift()!;
     if (visited.has(pageUrl)) continue;
+    if (visited.size >= MAX_PAGES) {
+      const left = new Set([pageUrl, ...queue.map(([queued]) => queued)].filter(queued => !visited.has(queued))).size;
+      stopped = `Stopped at the ${MAX_PAGES}-page limit: ${left} queued pages were not fetched.`;
+      break;
+    }
     visited.add(pageUrl);
     
     let page;
@@ -398,16 +407,14 @@ async function clonePage(url: string, outputDir: string, options: { depth?: numb
           const href = $(this).attr("href") || "";
           const linkUrl = new URL(href, page.finalUrl);
           if (sameOriginOnly && linkUrl.origin !== baseUrl.origin) return;
-          if (!visited.has(linkUrl.href) && visited.size < MAX_PAGES) {
-            queue.push([linkUrl.href, currentDepth + 1]);
-          }
+          if (!visited.has(linkUrl.href)) queue.push([linkUrl.href, currentDepth + 1]);
         } catch {}
       });
     }
   }
   
   const sizeMb = (totalBytes / 1024 / 1024).toFixed(2);
-  return { outputDir: root ?? outputDir, pagesCloned: visited.size, assetsDownloaded: assetUrls.size, totalSize: `${sizeMb} MB`, files };
+  return { outputDir: root ?? outputDir, pagesCloned: visited.size, assetsDownloaded: assetUrls.size, totalSize: `${sizeMb} MB`, files, stopped };
 }
 
 
@@ -643,6 +650,7 @@ server.tool(
         ...result.files.slice(0, 50).map(f => `- ${f}`),
       ];
       if (result.files.length > 50) lines.push(`... et ${result.files.length - 50} autres`);
+      if (result.stopped) lines.push("", result.stopped);
       lines.push("", `💡 Ouvre \`${result.outputDir}/index.html\` dans un navigateur pour voir le clone.`);
       
       return { content: [{ type: "text" as const, text: lines.join("\n") }] };
