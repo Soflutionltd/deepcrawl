@@ -55,6 +55,14 @@ pub fn extract(
         .select("script, style, noscript, iframe, template, svg, img[src^='data:']")
         .remove();
 
+    // Relative addresses are read against the page's <base> when it declares one.
+    let declared_base = document
+        .select("base[href]")
+        .first()
+        .attr("href")
+        .and_then(|href| page_url.join(href.trim()).ok());
+    let page_url = declared_base.as_ref().unwrap_or(page_url);
+
     // Relative addresses are made absolute in the document itself, so the markdown,
     // the link list and the image list all agree.
     let links = absolutize(&document, "a[href]", "href", page_url);
@@ -356,6 +364,14 @@ mod tests {
             "{}",
             extracted.markdown
         );
+    }
+
+    #[test]
+    fn relative_links_follow_the_base_of_the_page() {
+        let html = r#"<html><head><base href="/docs/v2/"></head><body><p><a href="install">Install</a> <img src="logo.png" alt="Logo"></p></body></html>"#;
+        let extracted = extract(html, &page_url(), everything()).expect("the page converts");
+        assert_eq!(extracted.links, ["https://example.org/docs/v2/install"]);
+        assert_eq!(extracted.images, ["https://example.org/docs/v2/logo.png"]);
     }
 
     #[test]
