@@ -34,7 +34,7 @@ sha2 = "0.11"
 spider = { version = "2.54.3", default-features = false, features = ["sync", "encoding", "reqwest_native_tls_native_roots"] }
 texting_robots = "0.2.2"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "process", "sync", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "process", "signal", "sync", "fs"] }
 # Not above the version of the copy Moli patches in, below.
 url = "2.5.8"
 

@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::io::{BufRead, BufReader, Write};
 use std::process::Command;
 
 use serde_json::json;
@@ -124,6 +125,60 @@ fn an_empty_proxy_variable_is_no_proxy() {
     let mut client = Client::launch(server);
     let listed = client.request("tools/list", json!({}));
     assert!(listed["result"]["tools"].is_array(), "{listed}");
+}
+
+/// A host that does not close the input asks the process to stop instead. The server
+/// must then stop by itself, which is also when it quits the Chrome it started.
+#[cfg(unix)]
+#[test]
+fn the_server_stops_when_it_is_asked_to() {
+    for signal in ["-TERM", "-INT"] {
+        let mut server = Command::new(SERVER)
+            .env_remove("DEEPCRAWL_PROXY")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        // Once it has answered, the server is up and listening for the signal.
+        let mut input = server.stdin.take().expect("the server has an input");
+        let mut output = BufReader::new(server.stdout.take().expect("the server has an output"));
+        let hello = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "deepcrawl-tests", "version": "1.0.0" },
+            },
+        });
+        writeln!(input, "{hello}").expect("the server input is writable");
+        let mut answer = String::new();
+        output
+            .read_line(&mut answer)
+            .expect("the server output is readable");
+        assert!(answer.contains("\"serverInfo\""), "{answer}");
+        let sent = Command::new("kill")
+            .args([signal, &server.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "{signal} could not be sent");
+
+        let patience = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut stopped_by_itself = false;
+        while !stopped_by_itself && std::time::Instant::now() < patience {
+            stopped_by_itself = server
+                .try_wait()
+                .expect("the server can be waited for")
+                .is_some();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !stopped_by_itself {
+            server.kill().expect("the server can be killed");
+        }
+        let exit = server.wait().expect("the server can be waited for");
+        assert!(stopped_by_itself, "{signal}: the server did not stop");
+        // Ended by its own code, not by the default effect of the signal.
+        assert!(exit.success(), "{signal}: the server ended with {exit}");
+    }
 }
 
 #[test]

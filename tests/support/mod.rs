@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -11,7 +12,8 @@ pub const SERVER: &str = env!("CARGO_BIN_EXE_deepcrawl-mcp");
 
 pub struct Client {
     process: Child,
-    input: ChildStdin,
+    /// Closed first when the test ends, which is how a host tells the server to stop.
+    input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     next_id: u64,
 }
@@ -43,7 +45,7 @@ impl Client {
         let output = BufReader::new(process.stdout.take().expect("the server has an output"));
         let mut client = Self {
             process,
-            input,
+            input: Some(input),
             output,
             next_id: 1,
         };
@@ -101,14 +103,25 @@ impl Client {
     }
 
     fn send(&mut self, message: &Value) {
-        writeln!(self.input, "{message}").expect("the server input is writable");
-        self.input.flush().expect("the server input is flushed");
+        let input = self.input.as_mut().expect("the server input is open");
+        writeln!(input, "{message}").expect("the server input is writable");
+        input.flush().expect("the server input is flushed");
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // The server may already have exited; either way it must not outlive the test.
+        // Closing its input lets the server quit the Chrome it may have started; killed
+        // at once, it would leave that Chrome running after the tests.
+        drop(self.input.take());
+        let patience = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < patience {
+            if matches!(self.process.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // It did not stop by itself; either way it must not outlive the test.
         let _killed = self.process.kill();
         let _reaped = self.process.wait();
     }

@@ -41,16 +41,63 @@ fn main() -> ExitCode {
     }
 }
 
-#[tokio::main]
-async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let outcome = runtime.block_on(run());
+    // Not waited for: the thread reading standard input only returns when the host
+    // closes it, which a host that asked the process to stop may never do.
+    runtime.shutdown_background();
+    outcome
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // A proxy that cannot be used stops the server here, with the reason: reading
     // without it would send requests from an address the user meant to keep out of them.
     let proxy = proxy::Proxy::from_environment(guard::AddressPolicy::PublicOnly).await?;
     let server = mcp::Deepcrawl::new(proxy)?;
-    let service = server.clone().serve(rmcp::transport::stdio()).await?;
-    let stopped = service.waiting().await;
+    // A host ends a server by closing its input, or by asking the process to stop,
+    // which it may do before it has said anything.
+    let stop = asked_to_stop();
+    tokio::pin!(stop);
+    let service = tokio::select! {
+        service = server.clone().serve(rmcp::transport::stdio()) => service?,
+        () = &mut stop => return Ok(()),
+    };
+    let stopped = tokio::select! {
+        stopped = service.waiting() => Some(stopped),
+        () = &mut stop => None,
+    };
     // Whatever ended the session, the Chrome it may have started must not outlive it.
     server.shutdown().await;
-    stopped?;
+    if let Some(stopped) = stopped {
+        stopped?;
+    }
     Ok(())
+}
+
+/// Returns when the process is asked to stop: SIGTERM or SIGINT, Ctrl-C on Windows.
+#[cfg(unix)]
+async fn asked_to_stop() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let (Ok(mut terminate), Ok(mut interrupt)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        // Without handlers the signals keep their default effect: the process still stops.
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn asked_to_stop() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
