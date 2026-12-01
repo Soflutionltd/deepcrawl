@@ -3,10 +3,10 @@
   "name": "deepcrawl",
   "display_name": "Deepcrawl",
   "version": "0.0.0",
-  "description": "Clone websites, scrape pages to markdown and crawl whole sites. A free Firecrawl alternative.",
-  "long_description": "Deepcrawl scrapes any page to clean markdown, crawls entire sites, and clones websites. It runs locally, with no API key.",
+  "description": "Scrape web pages to markdown, crawl and map sites, save local page copies. Local, no API key.",
+  "long_description": "Deepcrawl gives an AI agent four tools: scrape a public page to markdown, crawl up to 100 pages of a site, list a site's URLs, and save a local copy of a page with its assets. It runs on your computer, with no account and no API key. It does not read robots.txt rules and cannot read pages behind a login.",
   "author": {
-    "name": "Soflution Ltd",
+    "name": "Soflution",
     "email": "contact@soflution.com",
     "url": "https://github.com/Soflutionltd"
   },

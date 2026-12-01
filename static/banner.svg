@@ -22,7 +22,7 @@
   <line x1="100" y1="100" x2="116" y2="100" stroke="#8b5cf6" stroke-width="1.5" opacity="0.4"/>
   <!-- Title -->
   <text x="140" y="95" fill="#f8fafc" font-family="system-ui, -apple-system, sans-serif" font-size="42" font-weight="700">deepcrawl</text>
-  <text x="140" y="125" fill="#94a3b8" font-family="system-ui, -apple-system, sans-serif" font-size="16">Clone, scrape and crawl any website. Free Firecrawl alternative.</text>
+  <text x="140" y="125" fill="#94a3b8" font-family="system-ui, -apple-system, sans-serif" font-size="16">Scrape, crawl, map and copy web pages from an AI agent.</text>
   <!-- Tags -->
   <rect x="140" y="145" width="70" height="24" rx="12" fill="#06b6d4" opacity="0.15"/>
   <text x="175" y="161" fill="#06b6d4" font-family="system-ui, sans-serif" font-size="11" text-anchor="middle">scrape</text>

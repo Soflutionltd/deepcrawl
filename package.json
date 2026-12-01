@@ -1,7 +1,7 @@
 {
   "name": "deepcrawl-mcp",
   "version": "1.1.1",
-  "description": "MCP server to clone websites, scrape pages to markdown, and crawl entire sites. Free Firecrawl alternative.",
+  "description": "Local MCP server that scrapes web pages to markdown, crawls and maps sites, and saves local copies of pages. No API key.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -46,7 +46,7 @@
   "bugs": {
     "url": "https://github.com/Soflutionltd/deepcrawl/issues"
   },
-  "author": "Soflution Ltd",
+  "author": "Soflution",
   "engines": {
     "node": ">=18.17"
   }
