@@ -12,7 +12,7 @@ use url::Url;
 
 pub const MAX_FIELDS: usize = 30;
 /// The most values one field keeps; the count of what was left out is reported.
-const MAX_VALUES: usize = 200;
+pub const MAX_VALUES: usize = 200;
 /// The most characters one value keeps.
 const MAX_VALUE_CHARS: usize = 2000;
 /// Attributes whose value is an address, made absolute like the links of a page.
@@ -49,12 +49,16 @@ pub struct PageData {
     pub meta: BTreeMap<String, String>,
     /// The schema.org blocks of the page, as it wrote them.
     pub json_ld: Vec<Value>,
-    /// For each field asked for, the values found, in the order of the page.
+    /// For each field asked for, one value per element found, in the order of the page:
+    /// an element without text, or without the attribute, gives an empty value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<BTreeMap<String, Vec<String>>>,
     /// What was cut or could not be read.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// How many elements each field found on the page, kept or not.
+    #[serde(skip)]
+    pub found: BTreeMap<String, usize>,
 }
 
 /// Reads the fields a caller asked for, so that a mistake is reported before any page is fetched.
@@ -79,7 +83,8 @@ pub fn parse_fields(asked: &BTreeMap<String, String>) -> Result<Vec<Field>, Fiel
             Ok(Field {
                 name: name.clone(),
                 matcher,
-                attribute: attribute.map(str::to_owned),
+                // HTML attribute names are lower case once the page is parsed.
+                attribute: attribute.map(str::to_lowercase),
             })
         })
         .collect()
@@ -133,22 +138,13 @@ pub fn read(html: &str, page_url: &Url, fields: Option<&[Field]>) -> PageData {
     }
 
     if let Some(fields) = fields {
-        let mut found = BTreeMap::new();
+        let mut values = BTreeMap::new();
         for field in fields {
-            let values = values_of(&document, field, base);
-            if values.len() > MAX_VALUES {
-                data.notes.push(format!(
-                    "{}: the first {MAX_VALUES} of {} values are given",
-                    field.name,
-                    values.len()
-                ));
-            }
-            found.insert(
-                field.name.clone(),
-                values.into_iter().take(MAX_VALUES).collect(),
-            );
+            let (kept, found) = values_of(&document, field, base);
+            values.insert(field.name.clone(), kept);
+            data.found.insert(field.name.clone(), found);
         }
-        data.fields = Some(found);
+        data.fields = Some(values);
     }
     data
 }
@@ -162,7 +158,7 @@ fn meta_of(document: &Document, base: &Url) -> BTreeMap<String, String> {
         let key = key.trim().to_lowercase();
         let kept = META_NAMES.contains(&key.as_str())
             || META_FAMILIES.iter().any(|family| key.starts_with(family));
-        let content = tag.attr("content").map(|content| tidy(&content));
+        let content = tag.attr("content").map(|content| shorten(&tidy(&content)));
         if let Some(content) = content.filter(|content| kept && !content.is_empty()) {
             // A page that repeats a tag means the first one.
             meta.entry(key).or_insert(content);
@@ -189,27 +185,34 @@ fn meta_of(document: &Document, base: &Url) -> BTreeMap<String, String> {
     meta
 }
 
-/// Every value of one field, empty ones left out.
-fn values_of(document: &Document, field: &Field, base: &Url) -> Vec<String> {
-    document
-        .select_matcher(&field.matcher)
-        .nodes()
+/// The first values of one field, and how many elements it found in all.
+///
+/// Only the values kept are read: on a page of nested elements, reading the text of
+/// every match would copy the page once per element.
+fn values_of(document: &Document, field: &Field, base: &Url) -> (Vec<String>, usize) {
+    let matches = document.select_matcher(&field.matcher);
+    let nodes = matches.nodes();
+    let kept = nodes
         .iter()
-        .filter_map(|node| match &field.attribute {
-            Some(attribute) => {
-                let value = node.attr(attribute)?;
-                let value = value.trim();
-                if ADDRESS_ATTRIBUTES.contains(&attribute.as_str()) {
-                    base.join(value).ok().map(String::from)
-                } else {
-                    Some(value.to_owned())
+        .take(MAX_VALUES)
+        .map(|node| {
+            let value = match &field.attribute {
+                Some(attribute) => {
+                    let value = node.attr(attribute).unwrap_or_default();
+                    let value = value.trim();
+                    let is_an_address =
+                        !value.is_empty() && ADDRESS_ATTRIBUTES.contains(&attribute.as_str());
+                    match base.join(value) {
+                        Ok(address) if is_an_address => address.into(),
+                        _ => value.to_owned(),
+                    }
                 }
-            }
-            None => Some(tidy(&node.text())),
+                None => tidy(&node.text()),
+            };
+            shorten(&value)
         })
-        .filter(|value| !value.is_empty())
-        .map(|value| shorten(&value))
-        .collect()
+        .collect();
+    (kept, nodes.len())
 }
 
 /// One line of text: runs of spaces and line breaks become a single space.
@@ -286,6 +289,7 @@ mod tests {
             [json!({"@type":"Product","name":"K2","offers":{"price":"89.00"}})]
         );
         assert_eq!(data.fields, None);
+        assert!(data.found.is_empty());
         assert_eq!(
             data.notes,
             ["1 JSON-LD blocks of the page are not valid JSON and were left out"]
@@ -297,7 +301,7 @@ mod tests {
         let asked = fields(&[
             ("names", "article.item h2"),
             ("prices", ".item .price"),
-            ("links", "article.item a@href"),
+            ("links", "article.item a@HREF"),
             ("pictures", "img@src"),
             ("mail", "a[href^='mailto:sales@shop']"),
             ("nothing", "table td"),
@@ -306,7 +310,8 @@ mod tests {
             .fields
             .expect("fields were asked for");
         let of = |name: &str| found[name].iter().map(String::as_str).collect::<Vec<_>>();
-        assert_eq!(of("names"), ["K2", "K8 Pro"]);
+        // One value per element, so that fields read side by side stay in step.
+        assert_eq!(of("names"), ["K2", "K8 Pro", ""]);
         assert_eq!(of("prices"), ["89,00 €", "129,00 €"]);
         // Relative addresses follow the <base> of the page, like its links.
         assert_eq!(
@@ -348,14 +353,22 @@ mod tests {
     }
 
     #[test]
-    fn long_lists_and_long_values_are_cut_and_said_to_be() {
+    fn long_lists_and_long_values_are_cut() {
         let rows: String = (0..250).map(|row| format!("<li>row {row}</li>")).collect();
-        let html = format!("<ul>{rows}</ul><p>{}</p>", "x".repeat(MAX_VALUE_CHARS + 50));
+        let long = "x".repeat(MAX_VALUE_CHARS + 50);
+        let html = format!(
+            "<meta property=\"og:description\" content=\"{long}\"><ul>{rows}</ul><p>{long}</p>"
+        );
         let asked = fields(&[("rows", "li"), ("text", "p")]);
         let data = read(&html, &page(), Some(&asked));
+        assert_eq!(data.found["rows"], 250);
+        assert_eq!(data.found["text"], 1);
         let found = data.fields.expect("fields were asked for");
         assert_eq!(found["rows"].len(), MAX_VALUES);
         assert_eq!(found["text"][0].chars().count(), MAX_VALUE_CHARS + 1);
-        assert_eq!(data.notes, ["rows: the first 200 of 250 values are given"]);
+        assert_eq!(
+            data.meta["og:description"].chars().count(),
+            MAX_VALUE_CHARS + 1
+        );
     }
 }
