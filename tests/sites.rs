@@ -1,5 +1,5 @@
-//! The bench: 22 public sites read through the real server, from plain pages to pages
-//! behind anti-bot layers. It measures what a release reads and how fast.
+//! The bench: 23 public addresses read through the real server, from plain pages to pages
+//! behind anti-bot layers, and one PDF document. It measures what a release reads and how fast.
 //!
 //! It is not part of `cargo test`: it needs the network, and protected sites start
 //! refusing an address that reads them several times in a day. Run it on purpose:
@@ -99,12 +99,12 @@ fn ran_recently(stamp: &Path) -> bool {
 #[test]
 fn the_list_of_sites_is_well_formed() {
     let sites: Vec<Site> = serde_json::from_str(SITES).expect("tests/sites.json parses");
-    assert_eq!(sites.len(), 22);
+    assert_eq!(sites.len(), 23);
     for site in &sites {
         assert!(site.url.starts_with("https://"), "{}", site.url);
         assert!(!site.expect.trim().is_empty(), "{}", site.url);
         assert!(
-            ["static", "javascript", "protected"].contains(&site.kind.as_str()),
+            ["static", "document", "javascript", "protected"].contains(&site.kind.as_str()),
             "{}",
             site.url
         );
@@ -128,7 +128,7 @@ fn answers_are_judged_on_the_page_and_its_warning() {
 }
 
 #[test]
-#[ignore = "reads 22 public sites: run on purpose, at most once a day"]
+#[ignore = "reads 23 public sites: run on purpose, at most once a day"]
 fn the_sites_of_the_bench_are_read() {
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sites");
     std::fs::create_dir_all(&folder).expect("the results folder is created");

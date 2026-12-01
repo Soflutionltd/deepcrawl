@@ -11,6 +11,7 @@
   { "kind": "static", "url": "https://stripe.com/pricing", "expect": "per successful", "required": true },
   { "kind": "static", "url": "https://www.firecrawl.dev/pricing", "expect": "credits", "required": true },
   { "kind": "static", "url": "https://www.apple.com/fr/iphone/", "expect": "iPhone", "required": true },
+  { "kind": "document", "url": "https://arxiv.org/pdf/1706.03762", "expect": "Attention Is All You Need", "required": true },
   { "kind": "javascript", "url": "https://quotes.toscrape.com/js/", "expect": "Einstein", "required": true },
   { "kind": "javascript", "url": "https://react.dev/learn", "expect": "component", "required": true },
   { "kind": "javascript", "url": "https://www.npmjs.com/package/react", "expect": "Weekly Downloads", "required": false, "note": "the download count is outside the article: read with mainContentOnly false" },
