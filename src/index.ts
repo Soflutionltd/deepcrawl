@@ -57,18 +57,42 @@ async function detectPlaywright(): Promise<void> {
 
 // ─── Anti-bot: User-Agent rotation ───────────────────────────────────
 
-const USER_AGENTS = [
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Safari/605.1.15",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0",
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0",
+// A user agent and, for Chromium browsers, the client hints that browser sends with it.
+// Firefox and Safari send no Sec-Ch-Ua headers.
+interface BrowserProfile {
+  userAgent: string;
+  clientHints?: { brands: string; platform: string };
+}
+
+const CHROME_122 = '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"';
+const CHROME_121 = '"Not A(Brand";v="99", "Google Chrome";v="121", "Chromium";v="121"';
+const EDGE_121 = '"Not A(Brand";v="99", "Microsoft Edge";v="121", "Chromium";v="121"';
+
+const BROWSER_PROFILES: BrowserProfile[] = [
+  { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36", clientHints: { brands: CHROME_122, platform: '"macOS"' } },
+  { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36", clientHints: { brands: CHROME_122, platform: '"Windows"' } },
+  { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Safari/605.1.15" },
+  { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0" },
+  { userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36", clientHints: { brands: CHROME_122, platform: '"Linux"' } },
+  { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36", clientHints: { brands: CHROME_121, platform: '"macOS"' } },
+  { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0", clientHints: { brands: EDGE_121, platform: '"Windows"' } },
 ];
 
+function randomProfile(profiles: BrowserProfile[] = BROWSER_PROFILES): BrowserProfile {
+  return profiles[Math.floor(Math.random() * profiles.length)]!;
+}
+
 function randomUA(): string {
-  return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+  return randomProfile().userAgent;
+}
+
+function clientHintHeaders(profile: BrowserProfile): Record<string, string> {
+  if (!profile.clientHints) return {};
+  return {
+    "Sec-Ch-Ua": profile.clientHints.brands,
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": profile.clientHints.platform,
+  };
 }
 
 function randomDelay(min = 200, max = 1200): Promise<void> {
@@ -78,15 +102,14 @@ function randomDelay(min = 200, max = 1200): Promise<void> {
 // ─── HTTP Fetch ───────────────────────────────────────────────────────
 
 function getHeaders(): Record<string, string> {
+  const profile = randomProfile();
   return {
-    "User-Agent": randomUA(),
+    "User-Agent": profile.userAgent,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,fr;q=0.8",
     "Accept-Encoding": "identity",
     "Cache-Control": "no-cache",
-    "Sec-Ch-Ua": '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"macOS"',
+    ...clientHintHeaders(profile),
     "Sec-Fetch-Dest": "document",
     "Sec-Fetch-Mode": "navigate",
     "Sec-Fetch-Site": "none",
@@ -125,8 +148,11 @@ async function fetchWithPlaywright(url: string, op: Operation, timeoutMs = DEFAU
   let browser: Browser | undefined;
   try {
     browser = await playwright.chromium.launch({ headless: true, proxy: { server: proxy.url, bypass: "<-loopback>" } });
+    // The browser is Chromium: it takes a Chromium user agent, and the client hints that go with it.
+    const profile = randomProfile(BROWSER_PROFILES.filter(candidate => candidate.clientHints));
     const context = await browser.newContext({
-      userAgent: randomUA(),
+      userAgent: profile.userAgent,
+      extraHTTPHeaders: clientHintHeaders(profile),
       viewport: { width: 1920, height: 1080 },
       locale: "en-US",
       serviceWorkers: "block",
