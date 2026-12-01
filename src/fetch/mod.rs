@@ -6,7 +6,6 @@ pub mod ladder;
 pub mod moli;
 
 use std::fmt;
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -60,12 +59,4 @@ pub enum EngineError {
     Empty,
     #[error("no answer within {0} s")]
     Timeout(u64),
-}
-
-/// First executable called `name` on the PATH.
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file())
 }

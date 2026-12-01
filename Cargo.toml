@@ -10,20 +10,62 @@ repository = "https://github.com/Soflutionltd/deepcrawl"
 name = "deepcrawl-mcp"
 path = "src/main.rs"
 
+# The crates shared with Moli (futures, serde, tokio and the like) ask for a major version
+# only: Cargo.lock keeps them at the versions Moli was released and tested with.
 [dependencies]
 chromiumoxide = "0.9.1"
+clap = "4"
 dom_smoothie = "0.20.0"
-flate2 = "1.1.11"
-futures = "0.3.34"
+flate2 = "1"
+futures = "0.3"
 hex = "0.4.3"
 html-to-markdown-rs = "3.24.0"
+# The Moli browser engine, compiled in. It is not published on crates.io: pinned to the commit of its v1.1.28 release.
+moli = { git = "https://github.com/lexmount/moli", rev = "95948200df1bfa269c2f60a7c570bef1b8b247ab" }
 quick-xml = "0.41.0"
 rmcp = { version = "3.12.0", features = ["transport-io"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.3"
-spider = "2.54.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+# Without spider's disk feature: its SQLite build cannot be linked beside the one Moli needs.
+spider = { version = "2.54.3", default-features = false, features = ["sync", "encoding", "reqwest_native_tls_native_roots"] }
 texting_robots = "0.2.2"
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "process", "sync", "fs"] }
-url = "2.5.9"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "process", "sync", "fs"] }
+# Not above the version of the copy Moli patches in, below.
+url = "2.5.8"
+
+# Moli builds against modified copies of these crates. Cargo only applies patches declared by
+# the package being built, so its table is repeated here, at the revisions of Moli v1.1.28.
+[patch.crates-io]
+glifo = { git = "https://github.com/ldm0/vello", rev = "1f3376b102ca9a0950221f3df09316c4ef1299ba" }
+vello_common = { git = "https://github.com/ldm0/vello", rev = "1f3376b102ca9a0950221f3df09316c4ef1299ba" }
+openssl-sys = { git = "https://github.com/lexmount/rust-openssl", rev = "4497b245b09660f838dd00750616929b4cfe52ba" }
+parley = { git = "https://github.com/lexmount/parley", rev = "b456e278105eccf378fdbdb5cd1bcbffdc430c58" }
+fontique = { git = "https://github.com/lexmount/parley", rev = "b456e278105eccf378fdbdb5cd1bcbffdc430c58" }
+subsetter = { git = "https://github.com/lexmount/subsetter", rev = "8d3815245835af309559c3b4a872d6a0a54913a9" }
+url = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
+idna = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
+# Not in Moli's table: the patched url brings its own copies of these two, and reqwest, which
+# Moli does not use, needs url and serde_urlencoded to agree on them.
+form_urlencoded = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
+percent-encoding = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
+xml5ever = { git = "https://github.com/lexmount/html5ever", rev = "4574311c63e79bba7d4ddb98cb0562d8dad499ee" }
+curl = { git = "https://github.com/lexmount/curl-rust", rev = "0392e12475d8d1160d4cae07c172cac02797cc25" }
+curl-sys = { git = "https://github.com/lexmount/curl-rust", rev = "0392e12475d8d1160d4cae07c172cac02797cc25" }
+cookie = { git = "https://github.com/ldm0/cookie-rs", branch = "priority" }
+v8 = { git = "https://github.com/lexmount/moli", rev = "95948200df1bfa269c2f60a7c570bef1b8b247ab" }
+deno_v8 = { git = "https://github.com/lexmount/moli", rev = "95948200df1bfa269c2f60a7c570bef1b8b247ab" }
+selectors = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
+servo_arc = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
+stylo = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
+stylo_atoms = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
+stylo_dom = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
+stylo_static_prefs = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
+stylo_traits = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
+svgtypes = { git = "https://github.com/lexmount/svgtypes", rev = "520374d714d69f8e2dc93c81a9d6be559ecde3ff" }
+usvg = { git = "https://github.com/lexmount/resvg", rev = "a137793a5749c27862b724eef60c4734526b14a0" }
+taffy = { git = "https://github.com/ldm0/taffy", rev = "0a337871fa44db7d48571b06668f92737eefa8c2" }
+
+[patch."https://github.com/DioxusLabs/taffy"]
+taffy = { git = "https://github.com/ldm0/taffy", rev = "0a337871fa44db7d48571b06668f92737eefa8c2" }

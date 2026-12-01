@@ -6,7 +6,7 @@ use url::Url;
 
 use super::chrome::ChromeFetcher;
 use super::http::{ClientError, HttpFetcher};
-use super::moli::{MOLI_PATH_VARIABLE, MoliFetcher};
+use super::moli::MoliFetcher;
 use super::{Engine, EngineError, FetchedPage};
 use crate::extract::{ExtractOptions, Extracted, extract};
 use crate::guard::{AddressPolicy, GuardError, check_host, parse_url};
@@ -166,7 +166,7 @@ impl Ladder {
         Ok(Self {
             policy,
             http: HttpFetcher::new(policy)?,
-            moli: MoliFetcher::locate(),
+            moli: MoliFetcher::embedded(),
             chrome: Some(ChromeFetcher::new(policy)),
         })
     }
@@ -276,9 +276,9 @@ impl Ladder {
             Engine::Http => self.http.fetch(url).await,
             Engine::Moli => match &self.moli {
                 Some(moli) => moli.fetch(url).await,
-                None => Err(EngineError::Unavailable(format!(
-                    "moli is not on the PATH and {MOLI_PATH_VARIABLE} is not set"
-                ))),
+                None => Err(EngineError::Unavailable(
+                    "this program could not find its own executable".to_owned(),
+                )),
             },
             Engine::Chrome => match &self.chrome {
                 Some(chrome) => chrome.fetch(url).await,

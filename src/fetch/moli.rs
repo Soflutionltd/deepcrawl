@@ -1,21 +1,26 @@
-//! Moli: a headless engine that runs JavaScript without Chrome.
+//! Moli: a headless engine that runs JavaScript without Chrome, compiled into this program.
 //!
-//! One short-lived process per page: Moli starts in a few milliseconds, and a page
-//! that makes it crash cannot take a shared instance down with it.
+//! Each page is read by a short-lived copy of this same executable, started in engine
+//! mode: Moli starts in a few milliseconds, and a page that makes the engine crash or
+//! hang takes that copy down, not the server.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
+use clap::Parser;
+use moli::app::ServeTransport;
+use moli::cli::{Cli, normalize_args_for_compat};
 use serde::Deserialize;
 use tokio::process::Command;
 use url::Url;
 
-use super::{Engine, EngineError, FetchedPage, find_on_path};
+use super::{Engine, EngineError, FetchedPage};
 use crate::guard::GuardError;
 
-/// Environment variable naming the Moli executable, when it is not on the PATH.
-pub const MOLI_PATH_VARIABLE: &str = "DEEPCRAWL_MOLI";
+/// First argument that makes this executable run as the Moli engine instead of the server.
+pub const ENGINE_ARGUMENT: &str = "--moli-engine";
 const PAGE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Moli stops waiting for the page a little before we stop waiting for Moli.
 const PROCESS_GRACE: Duration = Duration::from_secs(5);
@@ -32,19 +37,49 @@ pub struct MoliFetcher {
     executable: PathBuf,
 }
 
+/// Runs the Moli engine with the arguments that followed [`ENGINE_ARGUMENT`], as the
+/// `moli` command line would, and returns the exit code it would have ended with.
+pub fn run_engine(arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    let command_line = std::iter::once(OsString::from("moli")).chain(arguments);
+    let cli = Cli::parse_from(normalize_args_for_compat(command_line));
+    let threads = moli::runtime_thread_budget::tokio_runtime_thread_budget();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .max_blocking_threads(threads)
+        .enable_all()
+        .build();
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Error: the engine could not start\nReason: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(moli::app::run_with_transport(cli, ServeTransport::Tcp)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // If stderr itself is gone, the exit code still tells the server the read failed.
+            let _reported = moli::app::write_error_report(&mut std::io::stderr().lock(), &error);
+            moli::app::error_exit_code(&error)
+        }
+    }
+}
+
 impl MoliFetcher {
-    /// The Moli named by `DEEPCRAWL_MOLI`, else the `moli` found on the PATH.
-    pub fn locate() -> Option<Self> {
-        let executable = match std::env::var_os(MOLI_PATH_VARIABLE) {
-            Some(path) => PathBuf::from(path),
-            None => find_on_path("moli")?,
-        };
-        executable.is_file().then_some(Self { executable })
+    /// The engine inside this very executable. `None` when the program cannot tell where it is.
+    pub fn embedded() -> Option<Self> {
+        // A test binary has no engine mode: started with the argument, it would run its tests.
+        if cfg!(test) {
+            return None;
+        }
+        let executable = std::env::current_exe().ok()?;
+        Some(Self { executable })
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, EngineError> {
         let run = Command::new(&self.executable)
             .args([
+                ENGINE_ARGUMENT,
                 "fetch",
                 "--dump",
                 "json",
