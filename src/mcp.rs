@@ -14,6 +14,9 @@ use std::time::Duration;
 use crate::cache::{Cache, RETENTION};
 use crate::clone::{CLONE_BUDGET, CloneReport, CloneRequest, clone_site};
 use crate::extract::ExtractOptions;
+use crate::fetch::chrome::{
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_SHOT_HEIGHT, Screenshot, Shot, ShotFormat,
+};
 use crate::fetch::http::ClientError;
 use crate::fetch::ladder::{Ladder, Reading, Start};
 use crate::site::{CRAWL_BUDGET, Crawl, CrawlRequest, Site, SiteMap};
@@ -30,10 +33,16 @@ const DEFAULT_PAGE_EXCERPT: usize = 2_000;
 const DEFAULT_CACHE_MINUTES: u64 = 60;
 const LISTED_PAGE_IMAGES: usize = 10;
 const MAX_CLONE_DEPTH: usize = 3;
+const MIN_SHOT_SIDE: u32 = 320;
+const MAX_SHOT_WIDTH: u32 = 2560;
+/// What MCP hosts accept for one image, in base64 characters.
+const MAX_IMAGE_CHARS: usize = 5_000_000;
 
 const INSTRUCTIONS: &str = "deepcrawl reads public web pages without an API key and returns them as markdown. \
 It sends no cookies and fills no forms, so it cannot read pages behind a login; use a browser tool for those.\n\
 Usual order: deepcrawl_scrape for one page; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
+deepcrawl_screenshot returns an image of the page as the Chrome installed on this machine displays it (1366 x 900 by default, or the whole page with fullPage, cut at 8000 pixels of height): \
+use it for what a page looks like (layout, design, charts), and deepcrawl_scrape for what it says. It needs Chrome and takes a few seconds.\n\
 deepcrawl_scrape reads one page: title, description, the engine that read it, markdown, then the images and links found on it.\n\
 deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from its sitemaps, robots.txt and the links of the given page. It reads one page, not the site.\n\
 deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
@@ -135,6 +144,29 @@ pub struct CloneToolRequest {
     pub js_render: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotRequest {
+    #[schemars(description = "URL de la page à capturer (http ou https, internet public)")]
+    pub url: String,
+    #[schemars(
+        description = "Capturer la page entière depuis le haut, jusqu'à 8000 pixels de hauteur, au lieu de la seule fenêtre (défaut: false)"
+    )]
+    pub full_page: Option<bool>,
+    #[schemars(
+        description = "Largeur de la fenêtre en pixels, de 320 à 2560 (défaut: 1366). 390 donne la mise en page mobile de la plupart des sites"
+    )]
+    pub width: Option<u32>,
+    #[schemars(
+        description = "Hauteur de la fenêtre en pixels, de 320 à 8000 (défaut: 900). Sans effet avec fullPage"
+    )]
+    pub height: Option<u32>,
+    #[schemars(
+        description = "Format de l'image: \"png\" (net, plus lourd) ou \"jpeg\" (plus léger, à préférer avec fullPage) (défaut: \"png\")"
+    )]
+    pub format: Option<String>,
+}
+
 /// How much of each crawled page is shown.
 #[derive(Debug, Clone, Copy)]
 struct CrawlView {
@@ -224,6 +256,40 @@ impl Deepcrawl {
             Ok(reading) => {
                 CallToolResult::success(vec![ContentBlock::text(render_scrape(&reading, window))])
             }
+            Err(error) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
+            }
+        }
+    }
+
+    #[tool(
+        name = "deepcrawl_screenshot",
+        description = "Capture une page web publique telle que Chrome l'affiche et retourne l'image (PNG ou JPEG): la fenêtre seule ou la page entière, à la largeur voulue. Pour voir une mise en page, un design ou un graphique; pour le texte, utiliser deepcrawl_scrape. Utilise le Chrome installé sur cette machine. Sans clé d'API.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn screenshot(
+        &self,
+        Parameters(request): Parameters<ScreenshotRequest>,
+    ) -> CallToolResult {
+        let shot = match shot_asked(&request) {
+            Ok(shot) => shot,
+            Err(refusal) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Erreur: {refusal}"
+                ))]);
+            }
+        };
+        match self.ladder.screenshot(&request.url, shot).await {
+            Ok(screenshot) if screenshot.base64.len() > MAX_IMAGE_CHARS => {
+                CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Erreur: {}",
+                    too_heavy(&screenshot)
+                ))])
+            }
+            Ok(screenshot) => CallToolResult::success(vec![
+                ContentBlock::text(render_screenshot(&screenshot)),
+                ContentBlock::image(screenshot.base64, screenshot.format.mime_type()),
+            ]),
             Err(error) => {
                 CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
             }
@@ -357,6 +423,70 @@ impl Deepcrawl {
             }
         }
     }
+}
+
+/// The screenshot a request asks for, or why it cannot be taken.
+fn shot_asked(request: &ScreenshotRequest) -> Result<Shot, String> {
+    let width = request.width.unwrap_or(DEFAULT_WIDTH);
+    let height = request.height.unwrap_or(DEFAULT_HEIGHT);
+    if !(MIN_SHOT_SIDE..=MAX_SHOT_WIDTH).contains(&width) {
+        return Err(format!(
+            "width must be between {MIN_SHOT_SIDE} and {MAX_SHOT_WIDTH}"
+        ));
+    }
+    if !(MIN_SHOT_SIDE..=MAX_SHOT_HEIGHT).contains(&height) {
+        return Err(format!(
+            "height must be between {MIN_SHOT_SIDE} and {MAX_SHOT_HEIGHT}"
+        ));
+    }
+    let format = match request.format.as_deref().map(str::trim) {
+        None | Some("png") => ShotFormat::Png,
+        Some("jpeg" | "jpg") => ShotFormat::Jpeg,
+        Some(other) => {
+            return Err(format!(
+                "format must be \"png\" or \"jpeg\", got \"{other}\""
+            ));
+        }
+    };
+    Ok(Shot {
+        width,
+        height,
+        full_page: request.full_page.unwrap_or(false),
+        format,
+    })
+}
+
+/// What to do about an image too heavy for a host to accept.
+fn too_heavy(screenshot: &Screenshot) -> String {
+    let megabytes = screenshot.base64.len() as f64 / 1_000_000.0;
+    let advice = match screenshot.format {
+        ShotFormat::Png => "ask for format: \"jpeg\", a smaller width, or the window only",
+        ShotFormat::Jpeg => "ask for a smaller width, or the window only",
+    };
+    format!(
+        "the image of {} is {megabytes:.1} MB once encoded, more than the {} MB a host accepts: {advice}",
+        screenshot.final_url,
+        MAX_IMAGE_CHARS / 1_000_000
+    )
+}
+
+fn render_screenshot(screenshot: &Screenshot) -> String {
+    let mut lines = vec![
+        format!("**URL:** {}", screenshot.final_url),
+        format!(
+            "**Image:** {} x {} pixels, {}",
+            screenshot.width,
+            screenshot.height,
+            screenshot.format.mime_type()
+        ),
+    ];
+    if let Some(page_height) = screenshot.cut_from {
+        lines.push(format!(
+            "The page is {page_height} pixels tall: the image stops at {}.",
+            screenshot.height
+        ));
+    }
+    lines.join("\n")
 }
 
 /// The folder a clone is written to: the one asked for, which must be absolute once `~`
@@ -800,8 +930,98 @@ mod tests {
                 "deepcrawl_clone",
                 "deepcrawl_crawl",
                 "deepcrawl_map",
-                "deepcrawl_scrape"
+                "deepcrawl_scrape",
+                "deepcrawl_screenshot"
             ]
+        );
+    }
+
+    fn shot_request(
+        width: Option<u32>,
+        height: Option<u32>,
+        format: Option<&str>,
+    ) -> ScreenshotRequest {
+        ScreenshotRequest {
+            url: "https://example.org/".to_owned(),
+            full_page: None,
+            width,
+            height,
+            format: format.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_screenshot_is_the_usual_window_in_png_unless_asked_otherwise() {
+        assert_eq!(
+            shot_asked(&shot_request(None, None, None)),
+            Ok(Shot {
+                width: 1366,
+                height: 900,
+                full_page: false,
+                format: ShotFormat::Png,
+            })
+        );
+        let phone = shot_asked(&shot_request(Some(390), Some(844), Some("jpg")));
+        assert_eq!(
+            phone,
+            Ok(Shot {
+                width: 390,
+                height: 844,
+                full_page: false,
+                format: ShotFormat::Jpeg,
+            })
+        );
+    }
+
+    #[test]
+    fn a_screenshot_of_an_impossible_size_or_format_is_refused() {
+        for (request, said) in [
+            (
+                shot_request(Some(100), None, None),
+                "width must be between 320 and 2560",
+            ),
+            (
+                shot_request(Some(5000), None, None),
+                "width must be between 320 and 2560",
+            ),
+            (
+                shot_request(None, Some(9000), None),
+                "height must be between 320 and 8000",
+            ),
+            (
+                shot_request(None, None, Some("webp")),
+                "format must be \"png\" or \"jpeg\", got \"webp\"",
+            ),
+        ] {
+            assert_eq!(shot_asked(&request), Err(said.to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_screenshot_says_what_it_shows_and_where_it_stops() {
+        let mut screenshot = Screenshot {
+            final_url: url::Url::parse("https://example.org/pricing").expect("a valid address"),
+            base64: "aGk=".to_owned(),
+            format: ShotFormat::Jpeg,
+            width: 1366,
+            height: 8000,
+            cut_from: Some(12_400),
+        };
+        assert_eq!(
+            render_screenshot(&screenshot),
+            "**URL:** https://example.org/pricing\n**Image:** 1366 x 8000 pixels, image/jpeg\nThe page is 12400 pixels tall: the image stops at 8000."
+        );
+        screenshot.cut_from = None;
+        screenshot.height = 900;
+        assert_eq!(
+            render_screenshot(&screenshot),
+            "**URL:** https://example.org/pricing\n**Image:** 1366 x 900 pixels, image/jpeg"
+        );
+        screenshot.format = ShotFormat::Png;
+        screenshot.base64 = "A".repeat(MAX_IMAGE_CHARS + 1_000_000);
+        assert_eq!(
+            too_heavy(&screenshot),
+            "the image of https://example.org/pricing is 6.0 MB once encoded, more than the 5 MB a host accepts: ask for format: \"jpeg\", a smaller width, or the window only"
         );
     }
 

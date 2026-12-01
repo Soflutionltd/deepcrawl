@@ -9,7 +9,7 @@ use serde_json::json;
 use support::{Client, SERVER};
 
 #[test]
-fn the_server_introduces_itself_and_lists_its_four_tools() {
+fn the_server_introduces_itself_and_lists_its_five_tools() {
     let mut client = Client::start();
     let listed = client.request("tools/list", json!({}));
     let mut names: Vec<&str> = listed["result"]["tools"]
@@ -25,7 +25,8 @@ fn the_server_introduces_itself_and_lists_its_four_tools() {
             "deepcrawl_clone",
             "deepcrawl_crawl",
             "deepcrawl_map",
-            "deepcrawl_scrape"
+            "deepcrawl_scrape",
+            "deepcrawl_screenshot"
         ]
     );
     // Only the clone writes: a host shows the others as safe to call.
@@ -56,6 +57,14 @@ fn every_tool_refuses_an_address_of_this_machine() {
             json!({ "url": "http://10.0.0.1/", "outputDir": clone_folder }),
         ),
         ("deepcrawl_scrape", json!({ "url": "file:///etc/hosts" })),
+        (
+            "deepcrawl_screenshot",
+            json!({ "url": "http://127.0.0.1:9/" }),
+        ),
+        (
+            "deepcrawl_screenshot",
+            json!({ "url": "file:///etc/hosts" }),
+        ),
     ];
     for (tool, arguments) in calls {
         let answer = client.call(tool, arguments.clone());

@@ -4,7 +4,7 @@
 
 use url::Url;
 
-use super::chrome::ChromeFetcher;
+use super::chrome::{ChromeFetcher, Screenshot, Shot};
 use super::http::{ClientError, HttpFetcher};
 use super::moli::MoliFetcher;
 use super::{Engine, EngineError, FetchedPage};
@@ -332,6 +332,24 @@ impl Ladder {
             None => Err(ReadError::Unreadable {
                 url: url.into(),
                 attempts: attempts.join("; "),
+            }),
+        }
+    }
+
+    /// What the page looks like in Chrome, the only engine that displays pages.
+    pub async fn screenshot(&self, raw_url: &str, shot: Shot) -> Result<Screenshot, ReadError> {
+        let url = parse_url(raw_url, self.policy)?;
+        check_host(&url, self.policy).await?;
+        let captured = match &self.chrome {
+            Some(chrome) => chrome.screenshot(&url, shot).await,
+            None => Err(EngineError::Unavailable("turned off".to_owned())),
+        };
+        match captured {
+            Ok(screenshot) => Ok(screenshot),
+            Err(EngineError::Guard(refusal)) => Err(refusal.into()),
+            Err(error) => Err(ReadError::Unreadable {
+                url: url.into(),
+                attempts: format!("{}: {error}", Engine::Chrome),
             }),
         }
     }
