@@ -153,18 +153,23 @@ async function fetchWithPlaywright(url: string, op: Operation, timeoutMs = DEFAU
 
 // ─── Standard Fetch ──────────────────────────────────────────────────
 
-async function fetchPage(url: string, op: Operation, options: { timeoutMs?: number; jsRender?: boolean } = {}): Promise<{ html: string; finalUrl: string; status: number }> {
+async function fetchPage(url: string, op: Operation, options: { timeoutMs?: number; jsRender?: boolean; stayOnOrigin?: string } = {}): Promise<{ html: string; finalUrl: string; status: number }> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT;
   assertUrlAllowed(url);
   // Try Playwright first if JS rendering requested and available
   if (options.jsRender && playwrightAvailable) {
     const result = await fetchWithPlaywright(url, op, timeoutMs);
-    if (result) return result;
+    if (result) {
+      if (options.stayOnOrigin && new URL(result.finalUrl).origin !== options.stayOnOrigin) {
+        throw new RefusedError(`Refused: ${url} leads to ${result.finalUrl}, outside ${options.stayOnOrigin}.`);
+      }
+      return result;
+    }
     // Fallback to standard fetch
   }
   
   await randomDelay();
-  const res = await fetchGuarded(url, { timeoutMs, headers: getHeaders(), maxBytes: op.maxResponseBytes, budget: op.budget });
+  const res = await fetchGuarded(url, { timeoutMs, headers: getHeaders(), maxBytes: op.maxResponseBytes, budget: op.budget, stayOnOrigin: options.stayOnOrigin });
   if (res.status < 200 || res.status > 299) throw new Error(`HTTP ${res.status} from ${res.finalUrl}`);
   return { html: res.body.toString("utf8"), finalUrl: res.finalUrl, status: res.status };
 }
@@ -230,8 +235,8 @@ interface ScrapeResult {
   metadata: Record<string, string>;
 }
 
-async function scrapePage(url: string, op: Operation, options: { includeLinks?: boolean; includeImages?: boolean; mainContentOnly?: boolean; jsRender?: boolean } = {}): Promise<ScrapeResult> {
-  const page = await fetchPage(url, op, { jsRender: options.jsRender });
+async function scrapePage(url: string, op: Operation, options: { includeLinks?: boolean; includeImages?: boolean; mainContentOnly?: boolean; jsRender?: boolean; stayOnOrigin?: string } = {}): Promise<ScrapeResult> {
+  const page = await fetchPage(url, op, { jsRender: options.jsRender, stayOnOrigin: options.stayOnOrigin });
   
   const $ = cheerio.load(page.html);
   cleanHtml($);
@@ -316,7 +321,8 @@ async function clonePage(url: string, outputDir: string, op: Operation, options:
   const depth = options.depth ?? 0;
   const sameOriginOnly = options.sameOriginOnly ?? true;
   const jsRender = options.jsRender ?? false;
-  const baseUrl = new URL(url);
+  // Origin of the starting URL once its redirects are followed; links and later redirects must stay on it.
+  let origin: string | undefined;
   const visited = new Set<string>();
   // Asset URL → local path once saved, null when it could not be saved.
   const assetPaths = new Map<string, string | null>();
@@ -324,6 +330,7 @@ async function clonePage(url: string, outputDir: string, op: Operation, options:
   const failedPages: string[] = [];
   const failedAssets: string[] = [];
   let pagesCloned = 0;
+  let pagesFetched = 0;
 
   // Saves one asset under `dir` (once per URL) and returns its local path, or null when it could not be saved.
   const saveAsset = async (dir: string, assetUrl: string, isStylesheet = false): Promise<string | null> => {
@@ -358,16 +365,17 @@ async function clonePage(url: string, outputDir: string, op: Operation, options:
   while (queue.length > 0) {
     const [pageUrl, currentDepth] = queue.shift()!;
     if (visited.has(pageUrl)) continue;
-    if (visited.size >= MAX_PAGES) {
+    if (pagesFetched >= MAX_PAGES) {
       const left = new Set([pageUrl, ...queue.map(([queued]) => queued)].filter(queued => !visited.has(queued))).size;
       stopped = `Stopped at the ${MAX_PAGES}-page limit: ${left} queued pages were not fetched.`;
       break;
     }
     visited.add(pageUrl);
-    
+    pagesFetched++;
+
     let page;
     try {
-      page = await fetchPage(pageUrl, op, { jsRender });
+      page = await fetchPage(pageUrl, op, { jsRender, stayOnOrigin: sameOriginOnly ? origin : undefined });
     } catch (error) {
       if (pageUrl === url) throw error;
       if (error instanceof BudgetExhaustedError) {
@@ -378,6 +386,9 @@ async function clonePage(url: string, outputDir: string, op: Operation, options:
       continue;
     }
     root ??= prepareOutputDir(outputDir, { create: true });
+    origin ??= new URL(page.finalUrl).origin;
+    // A page reached through a redirect is known, and saved, under its final address.
+    visited.add(page.finalUrl);
     
     const $ = cheerio.load(page.html);
     
@@ -453,7 +464,7 @@ async function clonePage(url: string, outputDir: string, op: Operation, options:
 
     // Save HTML
     try {
-      const pagePath = localPathForUrl(pageUrl);
+      const pagePath = localPathForUrl(page.finalUrl);
       const finalHtml = $.html();
       writeInside(root, pagePath, finalHtml);
       totalBytes += Buffer.byteLength(finalHtml);
@@ -470,7 +481,7 @@ async function clonePage(url: string, outputDir: string, op: Operation, options:
         try {
           const href = $(this).attr("href") || "";
           const linkUrl = new URL(href, page.finalUrl);
-          if (sameOriginOnly && linkUrl.origin !== baseUrl.origin) return;
+          if (sameOriginOnly && linkUrl.origin !== origin) return;
           if (!visited.has(linkUrl.href)) queue.push([linkUrl.href, currentDepth + 1]);
         } catch {}
       });
@@ -495,8 +506,11 @@ interface CrawlResult {
 async function crawlSite(url: string, op: Operation, options: { maxPages?: number; sameOriginOnly?: boolean; includeImages?: boolean; jsRender?: boolean } = {}): Promise<CrawlResult> {
   const maxPages = Math.min(options.maxPages ?? 20, MAX_PAGES);
   const sameOriginOnly = options.sameOriginOnly ?? true;
-  const baseUrl = new URL(url);
+  // Origin of the starting URL once its redirects are followed; links and later redirects must stay on it.
+  let origin: string | undefined;
   const visited = new Set<string>();
+  // Final addresses of the pages read, so that a page reached through a redirect is not read twice.
+  const reached = new Set<string>();
   const queue: string[] = [url];
   const pages: CrawlResult["pages"] = [];
   const errors: string[] = [];
@@ -504,23 +518,26 @@ async function crawlSite(url: string, op: Operation, options: { maxPages?: numbe
 
   while (queue.length > 0 && visited.size < maxPages && !stopped) {
     // Process batch
-    const batch = queue.splice(0, MAX_CONCURRENT);
+    // The starting page goes alone: its final address sets the origin for all the others.
+    const batch = queue.splice(0, origin ? MAX_CONCURRENT : 1);
     const results = await Promise.allSettled(
       batch.filter(u => !visited.has(u)).map(async (pageUrl) => {
         visited.add(pageUrl);
         try {
-          const result = await scrapePage(pageUrl, op, { includeLinks: true, includeImages: options.includeImages ?? false, mainContentOnly: true, jsRender: options.jsRender ?? false });
+          const result = await scrapePage(pageUrl, op, { includeLinks: true, includeImages: options.includeImages ?? false, mainContentOnly: true, jsRender: options.jsRender ?? false, stayOnOrigin: sameOriginOnly ? origin : undefined });
           pages.push({ url: result.url, title: result.title, markdown: result.markdown });
+          origin ??= new URL(result.url).origin;
+          reached.add(result.url);
           
           // Add discovered links to queue
           for (const link of result.links) {
             try {
               const linkUrl = new URL(link);
-              if (sameOriginOnly && linkUrl.origin !== baseUrl.origin) continue;
+              if (sameOriginOnly && linkUrl.origin !== origin) continue;
               // Skip non-HTML resources
               const ext = extname(linkUrl.pathname).toLowerCase();
               if ([".pdf", ".jpg", ".png", ".gif", ".svg", ".css", ".js", ".zip", ".mp4", ".mp3", ".webp"].includes(ext)) continue;
-              if (!visited.has(linkUrl.href) && visited.size + queue.length < maxPages) {
+              if (!visited.has(linkUrl.href) && !reached.has(linkUrl.href) && visited.size + queue.length < maxPages) {
                 queue.push(linkUrl.href);
               }
             } catch {}
@@ -545,11 +562,12 @@ interface MapResult {
   total: number;
   /** "<url>: <reason>" for each file left out because of a size limit. */
   skipped: string[];
+  /** "<url>: <reason>" when the page given could not be read (its links are then missing from the list). */
+  startError?: string;
 }
 
 async function mapSite(url: string, op: Operation, options: { maxUrls?: number } = {}): Promise<MapResult> {
   const maxUrls = options.maxUrls ?? 200;
-  const baseUrl = new URL(url);
   const urls = new Set<string>();
   let fromSitemap = 0;
   let fromCrawl = 0;
@@ -559,27 +577,44 @@ async function mapSite(url: string, op: Operation, options: { maxUrls?: number }
     if (isSizeLimit(error)) skipped.push(`${fileUrl}: ${error.message}`);
   };
 
+  // The page given goes first: its final address, after redirects, is the origin of the map.
+  // Sitemaps, the URLs they list and the links of the page are kept only when they are on it.
+  let origin = assertUrlAllowed(url).origin;
+  let startLinks: string[] = [];
+  let startError: string | undefined;
+  try {
+    const start = await scrapePage(url, op, { includeLinks: true, includeImages: false });
+    origin = new URL(start.url).origin;
+    startLinks = start.links;
+  } catch (error) {
+    if (error instanceof RefusedError) throw error;
+    startError = `${url}: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  const onOrigin = (candidate: string): boolean => {
+    try { return new URL(candidate).origin === origin; } catch { return false; }
+  };
+
   // Try sitemap.xml
   const sitemapUrls = [
-    `${baseUrl.origin}/sitemap.xml`,
-    `${baseUrl.origin}/sitemap_index.xml`,
-    `${baseUrl.origin}/sitemap-index.xml`,
+    `${origin}/sitemap.xml`,
+    `${origin}/sitemap_index.xml`,
+    `${origin}/sitemap-index.xml`,
   ];
   
   for (const sitemapUrl of sitemapUrls) {
     try {
-      const page = await fetchPage(sitemapUrl, op, { timeoutMs: 10000 });
+      const page = await fetchPage(sitemapUrl, op, { timeoutMs: 10000, stayOnOrigin: origin });
       // Parse sitemap XML
       const $ = cheerio.load(page.html, { xmlMode: true });
       // Standard sitemap
       $("url > loc").each(function() {
         const loc = $(this).text().trim();
-        if (loc && urls.size < maxUrls) { urls.add(loc); fromSitemap++; }
+        if (onOrigin(loc) && urls.size < maxUrls) { urls.add(loc); fromSitemap++; }
       });
       // Sitemap index
       $("sitemap > loc").each(function() {
         const loc = $(this).text().trim();
-        if (loc) {
+        if (onOrigin(loc)) {
           // Could recursively fetch sub-sitemaps, but keep it simple
           urls.add(loc);
         }
@@ -590,39 +625,31 @@ async function mapSite(url: string, op: Operation, options: { maxUrls?: number }
   
   // Also try robots.txt for sitemap references
   try {
-    const robotsPage = await fetchPage(`${baseUrl.origin}/robots.txt`, op, { timeoutMs: 5000 });
+    const robotsPage = await fetchPage(`${origin}/robots.txt`, op, { timeoutMs: 5000, stayOnOrigin: origin });
     const sitemapMatches = robotsPage.html.match(/Sitemap:\s*(.+)/gi);
     if (sitemapMatches) {
       for (const match of sitemapMatches) {
         const smUrl = match.replace(/Sitemap:\s*/i, "").trim();
-        if (!sitemapUrls.includes(smUrl)) {
+        if (onOrigin(smUrl) && !sitemapUrls.includes(smUrl)) {
           try {
-            const page = await fetchPage(smUrl, op, { timeoutMs: 10000 });
+            const page = await fetchPage(smUrl, op, { timeoutMs: 10000, stayOnOrigin: origin });
             const $ = cheerio.load(page.html, { xmlMode: true });
             $("url > loc").each(function() {
               const loc = $(this).text().trim();
-              if (loc && urls.size < maxUrls) { urls.add(loc); fromSitemap++; }
+              if (onOrigin(loc) && urls.size < maxUrls) { urls.add(loc); fromSitemap++; }
             });
           } catch (error) { noteSizeLimit(smUrl, error); }
         }
       }
     }
-  } catch (error) { noteSizeLimit(`${baseUrl.origin}/robots.txt`, error); }
+  } catch (error) { noteSizeLimit(`${origin}/robots.txt`, error); }
   
-  // Crawl homepage for additional links
-  try {
-    const result = await scrapePage(url, op, { includeLinks: true, includeImages: false });
-    for (const link of result.links) {
-      try {
-        const linkUrl = new URL(link);
-        if (linkUrl.origin === baseUrl.origin && urls.size < maxUrls) {
-          if (!urls.has(linkUrl.href)) { urls.add(linkUrl.href); fromCrawl++; }
-        }
-      } catch {}
-    }
-  } catch (error) { noteSizeLimit(url, error); }
+  // Links of the page given
+  for (const link of startLinks) {
+    if (onOrigin(link) && urls.size < maxUrls && !urls.has(link)) { urls.add(link); fromCrawl++; }
+  }
 
-  return { urls: [...urls], fromSitemap, fromCrawl, total: urls.size, skipped };
+  return { urls: [...urls], fromSitemap, fromCrawl, total: urls.size, skipped, startError };
 }
 
 
@@ -784,6 +811,7 @@ server.tool(
         "## URLs",
         ...result.urls.map(u => `- ${u}`),
       ];
+      if (result.startError) lines.push("", "## Page not read", `- ${result.startError}`);
       if (result.skipped.length > 0) lines.push("", "## Skipped", ...result.skipped.map(e => `- ${e}`));
       return { content: [{ type: "text" as const, text: lines.join("\n") }] };
     } catch (err: any) {
