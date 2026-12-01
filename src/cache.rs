@@ -81,6 +81,8 @@ impl Cache {
             page_url: Url::parse(&entry.page_url).ok()?,
             engine: entry.engine,
             extracted: entry.extracted,
+            // Only readings without a caveat are stored.
+            caveat: None,
         })
     }
 
@@ -211,6 +213,7 @@ mod tests {
                 links: vec!["https://example.org/next".to_owned()],
                 images: vec!["https://example.org/a.png".to_owned()],
             },
+            caveat: None,
         }
     }
 

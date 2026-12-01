@@ -32,6 +32,24 @@ const CHALLENGE_MARKERS: [&str; 13] = [
     "enable javascript",
     "javascript is not available",
 ];
+/// Titles blocking layers give their pages. The body of such a page often names none of the
+/// markers above ("Sorry, you have been blocked"), so the title is read as well.
+const BLOCK_TITLES: [&str; 14] = [
+    "attention required",
+    "just a moment",
+    "access denied",
+    "access to this page has been denied",
+    "request unsuccessful",
+    "you have been blocked",
+    "pardon our interruption",
+    "robot check",
+    "are you a robot",
+    "security check",
+    "403 forbidden",
+    "too many requests",
+    "accès refusé",
+    "vous avez été bloqué",
+];
 
 /// Where the ladder starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +75,9 @@ pub struct Reading {
     pub page_url: Url,
     pub engine: Engine,
     pub extracted: Extracted,
+    /// Why what was read may not be the real content of the page, when there is a doubt.
+    /// `None` for a page an engine read in full, or that two engines agree is short.
+    pub caveat: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +129,44 @@ fn weigh(kept: Option<Fallback>, newcomer: Fallback) -> Step {
         _ if saw_more(length(&kept), length(&newcomer)) => Step::Keep(newcomer),
         // Two engines agree the page is short: it is short, the lighter engine's reading stands.
         _ => Step::Return(kept),
+    }
+}
+
+/// Judges a page by its title first, then by its text.
+fn judge_page(title: &str, markdown: &str) -> Quality {
+    let quality = judge(markdown);
+    let short_enough = markdown.chars().count() < CHALLENGE_LIMIT;
+    let lowered_title = title.to_lowercase();
+    if quality != Quality::NoText
+        && short_enough
+        && BLOCK_TITLES
+            .iter()
+            .any(|marker| lowered_title.contains(marker))
+    {
+        Quality::Challenge
+    } else {
+        quality
+    }
+}
+
+/// What to tell the reader about a reading no engine confirmed.
+fn caveat(fallback: &Fallback, attempts: &[String]) -> String {
+    let length = fallback.reading.extracted.markdown.chars().count();
+    let what = match fallback.quality {
+        Quality::ConsentWall => {
+            "this looks like a cookie consent screen shown instead of the page".to_owned()
+        }
+        _ => format!(
+            "only {length} characters were read, which may be an error page or a page whose content is loaded by JavaScript"
+        ),
+    };
+    if attempts.is_empty() {
+        format!("{what}; no engine read more")
+    } else {
+        format!(
+            "{what}; the other engines did not do better ({})",
+            attempts.join("; ")
+        )
     }
 }
 
@@ -243,8 +302,9 @@ impl Ladder {
                 page_url: page.final_url,
                 engine: page.engine,
                 extracted,
+                caveat: None,
             };
-            match judge(&reading.extracted.markdown) {
+            match judge_page(&reading.extracted.title, &reading.extracted.markdown) {
                 Quality::Full => return Ok((reading, page.html)),
                 Quality::Challenge => attempts.push(format!("{engine}: anti-bot page")),
                 Quality::NoText => attempts.push(format!("{engine}: no text")),
@@ -263,7 +323,12 @@ impl Ladder {
         }
 
         match kept {
-            Some(fallback) => Ok((fallback.reading, fallback.html)),
+            // No engine read the page in full and no two agreed on a short one: what was
+            // kept is handed over, with the reason not to take it for the page.
+            Some(mut fallback) => {
+                fallback.reading.caveat = Some(caveat(&fallback, &attempts));
+                Ok((fallback.reading, fallback.html))
+            }
             None => Err(ReadError::Unreadable {
                 url: url.into(),
                 attempts: attempts.join("; "),
@@ -334,7 +399,79 @@ mod tests {
                 links: Vec::new(),
                 images: Vec::new(),
             },
+            caveat: None,
         }
+    }
+
+    #[test]
+    fn a_block_page_is_recognised_by_its_title() {
+        let body =
+            "Sorry, you have been stopped.\n\nYou are unable to access this site. Ray ID: 8f2a.";
+        assert_eq!(judge(body), Quality::Thin, "the text alone says nothing");
+        assert_eq!(
+            judge_page("Attention Required! | Cloudflare", body),
+            Quality::Challenge
+        );
+        assert_eq!(
+            judge_page("Request unsuccessful. Incapsula incident ID", body),
+            Quality::Challenge
+        );
+        assert_eq!(judge_page("Accès refusé", body), Quality::Challenge);
+        // An article about being blocked is long, and is not a block page.
+        let article = "Why sites answer 403 Forbidden. ".repeat(100);
+        assert_eq!(
+            judge_page("403 Forbidden explained", &article),
+            Quality::Full
+        );
+        assert_eq!(judge_page("A short page", body), Quality::Thin);
+        assert_eq!(judge_page("Access denied", ""), Quality::NoText);
+    }
+
+    #[test]
+    fn an_unconfirmed_reading_says_why_it_may_not_be_the_page() {
+        let short = candidate(Engine::Http, "Loading the application", Quality::Thin);
+        assert_eq!(
+            caveat(
+                &short,
+                &["moli: HTTP 403".to_owned(), "chrome: no text".to_owned()]
+            ),
+            "only 23 characters were read, which may be an error page or a page whose content is loaded by JavaScript; the other engines did not do better (moli: HTTP 403; chrome: no text)"
+        );
+        let wall = candidate(
+            Engine::Moli,
+            "cookies cookies cookies",
+            Quality::ConsentWall,
+        );
+        assert_eq!(
+            caveat(&wall, &[]),
+            "this looks like a cookie consent screen shown instead of the page; no engine read more"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_page_only_one_engine_could_read_carries_a_caveat() {
+        let origin = crate::fetch::http::test_server::spawn().await;
+        let ladder =
+            Ladder::request_only(AddressPolicy::PublicAndLoopback).expect("the ladder builds");
+        let options = ExtractOptions {
+            main_content_only: true,
+            include_links: true,
+            include_images: true,
+        };
+        let short = ladder
+            .read(&format!("{origin}/"), options, Start::Request)
+            .await
+            .expect("the short page is read");
+        let caveat = short
+            .caveat
+            .expect("a short page nobody confirmed has a caveat");
+        assert!(caveat.contains("moli: not available"), "{caveat}");
+
+        let full = ladder
+            .read(&format!("{origin}/site/"), options, Start::Request)
+            .await
+            .expect("the long page is read");
+        assert_eq!(full.caveat, None);
     }
 
     fn candidate(engine: Engine, markdown: &str, quality: Quality) -> Fallback {

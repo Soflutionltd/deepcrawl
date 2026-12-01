@@ -45,6 +45,8 @@ and whether they may copy that site. It stops after 150 seconds; the same call a
 Engines, tried in this order, each only when the one before failed or returned an empty, very short or anti-bot page: \
 http (one request, no JavaScript), moli (headless engine that runs JavaScript), chrome (the Chrome installed on this machine, headless, one page at a time). \
 jsRender: true skips http; use it when a page came back without the part you need, not by default.\n\
+A result with a \"Warning:\" line under its engine is a short page no engine could confirm, often an error page, a consent screen or an empty JavaScript shell: \
+tell the user the page was not really read instead of answering from it.\n\
 At most maxChars characters of markdown come back per call (60000 by default); a longer page ends with the offset to pass to read the rest.\n\
 Enforced: only http and https addresses on the public internet are asked for; a local or private address, or a host name with one, is refused before any engine starts. \
 The plain request also refuses every redirect to one, and each engine's final address is checked again. \
@@ -394,6 +396,16 @@ impl ServerHandler for Deepcrawl {
     }
 }
 
+/// The line that follows the engine of a reading no engine confirmed; empty otherwise.
+fn warning_line(reading: &Reading) -> String {
+    match &reading.caveat {
+        Some(caveat) => {
+            format!("\n**Warning:** {caveat}. Do not take this for the content of the page.")
+        }
+        None => String::new(),
+    }
+}
+
 fn render_scrape(reading: &Reading, window: Window) -> String {
     let extracted = &reading.extracted;
     let mut sections = Vec::new();
@@ -404,8 +416,10 @@ fn render_scrape(reading: &Reading, window: Window) -> String {
         sections.push(format!("> {}", extracted.description));
     }
     sections.push(format!(
-        "**URL:** {}\n**Engine:** {}",
-        reading.page_url, reading.engine
+        "**URL:** {}\n**Engine:** {}{}",
+        reading.page_url,
+        reading.engine,
+        warning_line(reading)
     ));
     let (body, rest) = window.cut(&extracted.markdown);
     sections.push(body);
@@ -565,8 +579,10 @@ fn render_crawl(crawl: &Crawl, view: CrawlView) -> String {
             };
             let source = if page.from_cache { " (from cache)" } else { "" };
             format!(
-                "---\n## {heading}\n**URL:** {}\n**Engine:** {}{source}",
-                page.reading.page_url, page.reading.engine
+                "---\n## {heading}\n**URL:** {}\n**Engine:** {}{source}{}",
+                page.reading.page_url,
+                page.reading.engine,
+                warning_line(&page.reading)
             )
         })
         .collect();
@@ -671,7 +687,30 @@ mod tests {
                     .collect(),
                 images: vec!["https://example.org/a.png".to_owned()],
             },
+            caveat: None,
         }
+    }
+
+    #[test]
+    fn a_doubtful_reading_is_announced_before_its_text() {
+        let mut doubtful = reading(0);
+        doubtful.caveat = Some("only 10 characters were read".to_owned());
+        let scrape = render_scrape(&doubtful, WHOLE);
+        assert!(
+            scrape.contains("**Engine:** moli\n**Warning:** only 10 characters were read. Do not take this for the content of the page.\n\nBody text."),
+            "{scrape}"
+        );
+        let crawl = render_crawl(
+            &crawl_of(vec![CrawledPage {
+                reading: doubtful,
+                from_cache: false,
+            }]),
+            VIEW,
+        );
+        assert!(
+            crawl.contains("**Engine:** moli\n**Warning:** only 10 characters were read. Do not take this for the content of the page.\n\nBody"),
+            "{crawl}"
+        );
     }
 
     #[test]

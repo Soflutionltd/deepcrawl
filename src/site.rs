@@ -355,6 +355,8 @@ impl Site {
         }
         let reading = self.ladder.read(page.as_str(), PAGE_OPTIONS, start).await?;
         let cache_trouble = match &self.cache {
+            // A doubtful reading is not kept: the next call tries the page again.
+            Some(_) if reading.caveat.is_some() => None,
             Some(cache) => cache
                 .store(page, start, &reading)
                 .await
