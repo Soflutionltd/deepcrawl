@@ -16,7 +16,7 @@ import {
   BudgetExhaustedError, ByteBudget, RefusedError, ResponseTooLargeError,
   assertUrlAllowed, assertUrlResolvesAllowed, currentPolicy, fetchGuarded, readSizeLimits, startGuardProxy,
 } from "./net.js";
-import { localPathForUrl, prepareOutputDir, writeInside } from "./files.js";
+import { cssUrlReferences, localPathForUrl, prepareOutputDir, writeInside } from "./files.js";
 import type { Browser } from "playwright";
 import { z } from "zod";
 import * as cheerio from "cheerio";
@@ -27,7 +27,7 @@ import { URL } from "url";
 import { homedir } from "os";
 
 const SERVER_NAME = "deepcrawl-mcp";
-const SERVER_VERSION = "1.1.1";
+const SERVER_VERSION = "1.2.0";
 const MAX_CONCURRENT = 5;
 const DEFAULT_TIMEOUT = 15000;
 const MAX_PAGES = 100;
@@ -147,7 +147,12 @@ async function fetchWithPlaywright(url: string, op: Operation, timeoutMs = DEFAU
   const proxy = await startGuardProxy(policy, op.budget);
   let browser: Browser | undefined;
   try {
-    browser = await playwright.chromium.launch({ headless: true, proxy: { server: proxy.url, bypass: "<-loopback>" } });
+    // WebRTC sends UDP that no HTTP proxy sees: it is kept off every route that does not go through the proxy.
+    browser = await playwright.chromium.launch({
+      headless: true,
+      proxy: { server: proxy.url, bypass: "<-loopback>" },
+      args: ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+    });
     // The browser is Chromium: it takes a Chromium user agent, and the client hints that go with it.
     const profile = randomProfile(BROWSER_PROFILES.filter(candidate => candidate.clientHints));
     const context = await browser.newContext({
@@ -483,12 +488,12 @@ async function clonePage(url: string, outputDir: string, op: Operation, options:
       // Background images in inline styles
       for (const el of $("[style*='url(']").toArray()) {
         let style = $(el).attr("style") || "";
-        for (const [, reference] of [...style.matchAll(/url\(['"]?(.*?)['"]?\)/g)]) {
+        for (const reference of cssUrlReferences(style)) {
           let assetUrl: string;
-          try { assetUrl = new URL(reference!, page.finalUrl).href; } catch { continue; }
+          try { assetUrl = new URL(reference, page.finalUrl).href; } catch { continue; }
           if (!/^https?:/i.test(assetUrl)) continue;
           const localPath = await saveAsset(root, assetUrl);
-          if (localPath) style = style.replace(reference!, localPath);
+          if (localPath) style = style.replace(reference, localPath);
         }
         $(el).attr("style", style);
       }
@@ -549,6 +554,8 @@ async function crawlSite(url: string, op: Operation, options: { maxPages?: numbe
   // Final addresses of the pages read, so that a page reached through a redirect is not read twice.
   const reached = new Set<string>();
   const queue: string[] = [url];
+  // Every address ever queued: two pages that link to the same address queue it once.
+  const queued = new Set<string>([url]);
   const pages: CrawlResult["pages"] = [];
   const errors: string[] = [];
   let stopped: string | undefined;
@@ -556,10 +563,11 @@ async function crawlSite(url: string, op: Operation, options: { maxPages?: numbe
   while (queue.length > 0 && visited.size < maxPages && !stopped) {
     // Process batch
     // The starting page goes alone: its final address sets the origin for all the others.
-    const batch = queue.splice(0, origin ? MAX_CONCURRENT : 1);
-    const results = await Promise.allSettled(
-      batch.filter(u => !visited.has(u)).map(async (pageUrl) => {
-        visited.add(pageUrl);
+    // Never more requests than what is left under the page limit.
+    const batch = queue.splice(0, origin ? Math.min(MAX_CONCURRENT, maxPages - visited.size) : 1);
+    for (const pageUrl of batch) visited.add(pageUrl);
+    await Promise.allSettled(
+      batch.map(async (pageUrl) => {
         try {
           const result = await scrapePage(pageUrl, op, { includeLinks: true, includeImages: options.includeImages ?? false, mainContentOnly: true, jsRender: options.jsRender ?? false, stayOnOrigin: sameOriginOnly ? origin : undefined });
           pages.push({ url: result.url, title: result.title, markdown: result.markdown, images: options.includeImages ? result.images : undefined });
@@ -574,7 +582,8 @@ async function crawlSite(url: string, op: Operation, options: { maxPages?: numbe
               // Skip non-HTML resources
               const ext = extname(linkUrl.pathname).toLowerCase();
               if ([".pdf", ".jpg", ".png", ".gif", ".svg", ".css", ".js", ".zip", ".mp4", ".mp3", ".webp"].includes(ext)) continue;
-              if (!visited.has(linkUrl.href) && !reached.has(linkUrl.href) && visited.size + queue.length < maxPages) {
+              if (!queued.has(linkUrl.href) && !reached.has(linkUrl.href) && visited.size + queue.length < maxPages) {
+                queued.add(linkUrl.href);
                 queue.push(linkUrl.href);
               }
             } catch {}
@@ -651,10 +660,8 @@ async function mapSite(url: string, op: Operation, options: { maxUrls?: number }
       // Sitemap index
       $("sitemap > loc").each(function() {
         const loc = $(this).text().trim();
-        if (onOrigin(loc)) {
-          // Could recursively fetch sub-sitemaps, but keep it simple
-          urls.add(loc);
-        }
+        // Sub-sitemaps are listed, not fetched.
+        if (onOrigin(loc) && urls.size < maxUrls) urls.add(loc);
       });
       if (urls.size > 0) break; // Found sitemap, stop trying
     } catch (error) { noteSizeLimit(sitemapUrl, error); }
@@ -694,9 +701,7 @@ async function mapSite(url: string, op: Operation, options: { maxUrls?: number }
 
 async function downloadCssAssets(cssUrl: string, cssContent: string, save: (assetUrl: string) => Promise<unknown>): Promise<void> {
   // Find url() references in CSS (fonts, images, imported stylesheets)
-  const urlMatches = cssContent.match(/url\(['"]?([^'")\s]+)['"]?\)/g) || [];
-  for (const match of urlMatches) {
-    const assetPath = match.replace(/url\(['"]?/, "").replace(/['"]?\)/, "");
+  for (const assetPath of cssUrlReferences(cssContent)) {
     if (assetPath.startsWith("data:") || assetPath.startsWith("#")) continue; // Skip data URIs and in-document references
     let assetUrl: string;
     try { assetUrl = new URL(assetPath, cssUrl).href; } catch { continue; }

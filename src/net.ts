@@ -106,6 +106,9 @@ export function isBlockedAddress(address: string): boolean {
   const firstFiveZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
   if (firstFiveZero && g[5] === 0xffff) return blockedV4.check(v4FromGroups(g[6], g[7]), "ipv4"); // ::ffff:a.b.c.d
   if (firstFiveZero && g[5] === 0) return true; // ::, ::1 and IPv4-compatible ::a.b.c.d
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    return blockedV4.check(v4FromGroups(g[6], g[7]), "ipv4"); // IPv4-translated ::ffff:0:a.b.c.d
+  }
   if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
     return blockedV4.check(v4FromGroups(g[6], g[7]), "ipv4"); // NAT64 64:ff9b::/96
   }

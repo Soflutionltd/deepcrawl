@@ -79,3 +79,25 @@ export function writeInside(root: string, relativePath: string, data: string | B
     closeSync(descriptor);
   }
 }
+
+const MAX_CSS_REFERENCE_LENGTH = 4096;
+
+/**
+ * The addresses inside the `url(...)` of a stylesheet or a style attribute, quotes removed.
+ * Read with a bounded look-ahead instead of a regular expression: the text comes from the remote
+ * site, and a pattern that backtracks takes minutes on a few megabytes of `url(` without a `)`.
+ */
+export function cssUrlReferences(css: string): string[] {
+  const references: string[] = [];
+  let from = 0;
+  for (;;) {
+    const open = css.indexOf("url(", from);
+    if (open === -1) return references;
+    const start = open + 4;
+    const close = css.slice(start, start + MAX_CSS_REFERENCE_LENGTH).indexOf(")");
+    if (close === -1) { from = start; continue; }
+    const reference = css.slice(start, start + close).trim().replace(/^['"]|['"]$/g, "").trim();
+    if (reference && !/\s/.test(reference)) references.push(reference);
+    from = start + close + 1;
+  }
+}
