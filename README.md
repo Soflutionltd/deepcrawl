@@ -33,10 +33,10 @@ It is not related to the `deepcrawl` package on npm, which is a different projec
 ## Before you install
 
 - **License.** MIT ([LICENSE](LICENSE)).
-- **What gets installed.** The npm package (about 106 kB unpacked for 1.1.1, per the npm registry) and its dependencies: `@modelcontextprotocol/sdk`, `cheerio`, `turndown`, and the optional `playwright` library. No browser is downloaded unless you ask for one ([JavaScript rendering](#javascript-rendering)).
+- **What gets installed.** The npm package (about 134 kB unpacked for 1.2.0) and its dependencies: `@modelcontextprotocol/sdk`, `cheerio`, `turndown`, and the optional `playwright` library. No browser is downloaded unless you ask for one ([JavaScript rendering](#javascript-rendering)).
 - **What runs.** Two Node.js processes while your MCP client is open: a supervisor (`bin/supervise.cjs`) and the server behind it. Nothing runs when the client is closed.
 - **It updates itself.** The supervisor installs new npm releases in the background and switches to them without asking. The new code runs with your user rights. `SOFLUTION_AUTO_UPDATE=0` turns this off ([Automatic updates](#automatic-updates)).
-- **What an agent can do with it.** Fetch public `http` and `https` URLs, and write a copy of a page into a folder made for it. The protections below are in the code of this repository and are **not in version 1.1.1 on npm**, which has none of them ([changelog](CHANGELOG.md)).
+- **What an agent can do with it.** Fetch public `http` and `https` URLs, and write a copy of a page into a folder made for it. The protections below are in version 1.2.0 and later; **versions up to 1.1.1 have none of them** ([changelog](CHANGELOG.md)).
   - Requests to your own machine and network are refused by default: `localhost`, private and link-local addresses, cloud metadata addresses (`169.254.169.254`), at the first URL and at every redirect. `DEEPCRAWL_ALLOW_PRIVATE=1` opens them, for example to read your own development server ([Settings](#settings)).
   - `deepcrawl_clone` writes only inside its output folder (default `~/deepcrawl-clones/<host>`), and only when that folder is new, empty, or was created by an earlier clone. Inside such a folder, files with the same names are overwritten without a prompt.
   - A response over 10 MiB is dropped, and one tool call stops after 100 MiB of downloads (both adjustable).
@@ -77,7 +77,7 @@ claude mcp add deepcrawl-mcp -- npx -y deepcrawl-mcp@latest
 npx -y deepcrawl-mcp@latest
 ```
 
-To stay on one version, write `deepcrawl-mcp@1.1.1` instead of `@latest` and set `SOFLUTION_AUTO_UPDATE=0` in the entry's `env`.
+To stay on one version, write `deepcrawl-mcp@1.2.0` instead of `@latest` and set `SOFLUTION_AUTO_UPDATE=0` in the entry's `env`.
 
 ### Automatic updates
 
@@ -90,7 +90,7 @@ Installed as above, deepcrawl keeps itself up to date without a restart of Claud
 
 What this does and does not guarantee:
 
-- Version 1.1.1 was published from GitHub Actions with npm provenance. The supervisor does not check provenance or any signature itself. It trusts the npm registry and whoever can publish `deepcrawl-mcp` there.
+- Versions 1.1.1 and later are published from GitHub Actions with npm provenance. The supervisor does not check provenance or any signature itself. It trusts the npm registry and whoever can publish `deepcrawl-mcp` there.
 - The version check is one HTTP GET for the package name. It carries no identifier and nothing about your machine or your use.
 - The update needs `npm` on your `PATH` (or next to `node`). Without it, the supervisor logs that a version is available and installs nothing.
 
@@ -118,7 +118,7 @@ By default deepcrawl fetches the HTML the server sends and does not run JavaScri
 
 ## Tools
 
-Tool descriptions, result labels and error messages are in English (`Error: ...`); version 1.1.1 on npm still writes them in French (`Erreur: ...`). Page content is returned in its original language.
+Tool descriptions, result labels and error messages are in English (`Error: ...`); versions up to 1.1.1 wrote them in French (`Erreur: ...`). Page content is returned in its original language.
 
 ### `deepcrawl_scrape`
 
@@ -207,7 +207,7 @@ A copy is most faithful for a single static page at the root of a site. [Known l
 | User agent | one of seven desktop browser strings (Chrome, Safari, Firefox, Edge), chosen at random per request |
 | `robots.txt` rules | not read |
 
-Not yet published to npm: the protections of this table that 1.1.1 lacks (schemes, local addresses, redirect checks, size limits), and the short usage note the server sends the MCP client at connection. See the [changelog](CHANGELOG.md).
+New in 1.2.0: the protections of this table that 1.1.1 lacks (schemes, local addresses, redirect checks, size limits), and the short usage note the server sends the MCP client at connection. See the [changelog](CHANGELOG.md).
 
 ### Settings
 
@@ -295,6 +295,7 @@ deepcrawl installs no service, no login item and no hook, and changes no setting
 **Other**
 
 - A response over the size limit is dropped whole, not cut: a page of 11 MiB is an error, not 10 MiB of text.
+- A clone has no limit on the number of files it saves for a page, only the per-call download limit: a page with hundreds of images takes minutes.
 - `jsRender` starts one browser per page, and up to five at once during a crawl. Inside a rendered page, the per-response limit applies to the final HTML only; the files the page loads count against the per-call limit.
 - Nothing here was measured or reviewed by a third party.
 

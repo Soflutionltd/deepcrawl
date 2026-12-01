@@ -1,6 +1,6 @@
 {
   "name": "deepcrawl-mcp",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Local MCP server that scrapes web pages to markdown, crawls and maps sites, and saves local copies of pages. No API key.",
   "type": "module",
   "main": "dist/index.js",
@@ -17,7 +17,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
     "cheerio": "^1.0.0",
-    "turndown": "^7.2.0"
+    "turndown": "^7.2.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -32,7 +33,6 @@
     "crawler",
     "scraper",
     "clone",
-    "firecrawl",
     "website",
     "markdown",
     "playwright"
@@ -49,5 +49,13 @@
   "author": "Soflution",
   "engines": {
     "node": ">=18.17"
-  }
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ]
 }

@@ -2,17 +2,20 @@
 
 What changed for the people who use deepcrawl, most recent first. Dates are the day a version reached npm (from the npm registry) unless a line says otherwise. This file was rebuilt from the git history, the npm registry and the GitHub releases.
 
-## Unreleased
+## 1.2.0 (2026-12-01)
 
-In the repository, not yet on npm.
-
-**Security fixes. They concern every published version, up to and including 1.1.1.**
+**Security fixes. They concern every earlier version, up to and including 1.1.1. Update.**
 
 - **Requests to the local network (SSRF).** Earlier versions fetched any URL an agent gave them, followed redirects without a check, and with `jsRender` handed the URL to Chromium as it was, `file://` included. An agent, or a page that had misled one, could read `localhost`, hosts of the private network or a cloud metadata address. Now only `http` and `https` URLs are fetched, and a request is refused when the host resolves to a loopback, private, link-local, carrier-grade NAT or reserved address, at the first URL and at each of 5 redirects at most. A rendered page sends all its traffic through a local proxy that applies the same rules. `DEEPCRAWL_ALLOW_PRIVATE=1` allows local addresses again, for example to read your own development server.
 - **Writes of `deepcrawl_clone`.** Earlier versions wrote into any folder named by the agent, created it, followed symbolic links, and overwrote what was there. The output folder must now be an absolute path to a new or empty folder, or to one created by an earlier clone (it holds a `.deepcrawl-clone` marker file). Each file is checked to be inside that folder, and a symbolic link on the way is refused. **This changes behavior:** a clone into a folder that already holds other files is refused, and so is a relative `outputDir`.
 - **Response size.** Earlier versions read any response whole into memory. A response is now dropped past 10 MiB after decompression (`DEEPCRAWL_MAX_RESPONSE_BYTES`), and a tool call stops after 100 MiB of downloads (`DEEPCRAWL_MAX_TOTAL_BYTES`).
 - **Page cap of a clone.** With `depth` 1 or more, the 100-page cap was checked when links were queued, not when pages were fetched: a page with 300 links led to 301 page requests. The cap now holds at fetch time, and the result says how many queued pages were left out.
 - **Origin scope.** `deepcrawl_map` fetched sitemaps named in `robots.txt` on any host and listed sitemap URLs of any host. Crawl, clone and map now stay on the origin the starting URL leads to after its redirects, and a later redirect that leaves it is refused.
+- **Page cap of a crawl.** Two pages of one batch that linked to the same address both fetched it, and a batch could go past the limit: a crawl with `maxPages: 100` on a site whose pages link to each other made about 220 requests. An address is now queued once and a batch never goes past the limit.
+- **Hostile stylesheets could freeze the server.** `url(...)` references were read with a regular expression that took minutes on a few megabytes of `url(` without a closing bracket. They are read in linear time.
+- **WebRTC in a rendered page** sent UDP packets that the proxy does not see, to local addresses too. It is switched off on every route that does not go through the proxy.
+- **`deepcrawl_map` ignored `maxUrls` for a sitemap index**: an index of 5,000 entries listed 5,000 addresses.
+- The IPv4-translated form of a local address (`::ffff:0:127.0.0.1`) is refused like the others.
 
 Fixes:
 

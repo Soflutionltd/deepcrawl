@@ -22,8 +22,7 @@
     "crawler",
     "markdown",
     "web",
-    "clone",
-    "firecrawl"
+    "clone"
   ],
   "server": {
     "type": "node",
