@@ -45,14 +45,23 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let outcome = runtime.block_on(run());
-    // Not waited for: the thread reading standard input only returns when the host
-    // closes it, which a host that asked the process to stop may never do.
-    runtime.shutdown_background();
-    outcome
+    let ended = runtime.block_on(run());
+    // After a signal the runtime is not waited for: the thread reading standard input
+    // only returns when the host closes it, which that host may never do. When the input
+    // was closed, the runtime ends as usual, once what was being written is written.
+    if matches!(ended, Ok(Ended::AskedToStop)) {
+        runtime.shutdown_background();
+    }
+    ended.map(|_| ())
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// What ended the session.
+enum Ended {
+    InputClosed,
+    AskedToStop,
+}
+
+async fn run() -> Result<Ended, Box<dyn std::error::Error>> {
     // A proxy that cannot be used stops the server here, with the reason: reading
     // without it would send requests from an address the user meant to keep out of them.
     let proxy = proxy::Proxy::from_environment(guard::AddressPolicy::PublicOnly).await?;
@@ -63,7 +72,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tokio::pin!(stop);
     let service = tokio::select! {
         service = server.clone().serve(rmcp::transport::stdio()) => service?,
-        () = &mut stop => return Ok(()),
+        () = &mut stop => return Ok(Ended::AskedToStop),
     };
     let stopped = tokio::select! {
         stopped = service.waiting() => Some(stopped),
@@ -71,10 +80,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Whatever ended the session, the Chrome it may have started must not outlive it.
     server.shutdown().await;
-    if let Some(stopped) = stopped {
-        stopped?;
+    match stopped {
+        Some(stopped) => {
+            stopped?;
+            Ok(Ended::InputClosed)
+        }
+        None => Ok(Ended::AskedToStop),
     }
-    Ok(())
 }
 
 /// Returns when the process is asked to stop: SIGTERM or SIGINT, Ctrl-C on Windows.

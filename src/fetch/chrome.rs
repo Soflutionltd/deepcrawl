@@ -10,22 +10,28 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chromiumoxide::auth::Credentials;
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::browser::{
+    SetDownloadBehaviorBehavior, SetDownloadBehaviorParams,
+};
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 use chromiumoxide::cdp::browser_protocol::fetch::{
     ContinueRequestParams, EventRequestPaused, FailRequestParams,
 };
+use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
 use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, Viewport,
+    CaptureScreenshotFormat, CaptureScreenshotParams, DialogType, EventJavascriptDialogOpening,
+    HandleJavaScriptDialogParams, Viewport,
 };
 use chromiumoxide::element::Element;
 use chromiumoxide::page::Page;
 use futures::StreamExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -52,13 +58,26 @@ const VISIT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long `Action::WaitFor` looks for its element.
 const WAIT_FOR_LIMIT: Duration = Duration::from_secs(10);
 const SCROLL_TO_BOTTOM: &str = "window.scrollTo(0, document.documentElement.scrollHeight)";
-/// Fields no text is typed into: what goes there is a secret of the user, never the
-/// business of a page reader.
-const SECRET_FIELD: &str = "function() { \
-    const type = (this.getAttribute('type') || '').toLowerCase(); \
-    const autocomplete = (this.getAttribute('autocomplete') || '').toLowerCase(); \
-    return type === 'password' || autocomplete.startsWith('cc-') \
-        || autocomplete.includes('password') || autocomplete === 'one-time-code'; }";
+/// What has the focus, judged just before text is typed: text goes to the element that has
+/// the focus, which is not always the one that was clicked (a label, a wrapper, a script
+/// that moves the focus). Answers `text` for a field text may go to, `secret` for one that
+/// takes a password, a payment detail or a one-time code, `none` for anything else.
+const FOCUSED_FIELD: &str = "(() => { \
+    let field = document.activeElement; \
+    while (field && field.shadowRoot && field.shadowRoot.activeElement) { \
+        field = field.shadowRoot.activeElement; \
+    } \
+    if (!field) return 'none'; \
+    const tag = field.tagName.toLowerCase(); \
+    const type = (field.getAttribute('type') || 'text').toLowerCase(); \
+    const typed = ['text', 'search', 'email', 'url', 'tel', 'number', 'password']; \
+    const takesText = tag === 'textarea' || field.isContentEditable \
+        || (tag === 'input' && typed.includes(type)); \
+    if (!takesText) return 'none'; \
+    const said = ['autocomplete', 'name', 'id', 'placeholder', 'aria-label'] \
+        .map((attribute) => field.getAttribute(attribute) || '').join(' ').toLowerCase(); \
+    const secret = /pass|pwd|secret|card|cvv|cvc|cc-|iban|otp|one-time|ssn|token/; \
+    return type === 'password' || secret.test(said) ? 'secret' : 'text'; })()";
 
 /// One thing done on a page before it is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +173,9 @@ pub struct ChromeFetcher {
     /// Held for a whole page read: Chrome reads one page at a time, which also
     /// keeps this machine's address from hammering a site.
     session: Mutex<Option<Session>>,
+    /// Tells the page being read that the server is stopping: Chrome is not kept
+    /// waiting for a visit that may last a minute and a half.
+    stopping: Notify,
 }
 
 impl ChromeFetcher {
@@ -162,6 +184,7 @@ impl ChromeFetcher {
             policy,
             proxy,
             session: Mutex::new(None),
+            stopping: Notify::new(),
         }
     }
 
@@ -184,10 +207,28 @@ impl ChromeFetcher {
     ) -> Result<Visit, EngineError> {
         let policy = self.policy;
         let proxy = self.proxy.as_ref();
-        self.with_page(VISIT_TIMEOUT, async |page| {
-            visit_page(page, url, policy, proxy, actions, shot).await
-        })
-        .await
+        // How far the visit got, for the case where it has to be cut short.
+        let reached = AtomicUsize::new(0);
+        let visited = self
+            .with_page(VISIT_TIMEOUT, async |page| {
+                visit_page(page, url, policy, proxy, actions, shot, &reached).await
+            })
+            .await;
+        match visited {
+            Err(EngineError::Timeout(seconds)) => {
+                let during = match actions.get(reached.load(Ordering::Relaxed).wrapping_sub(1)) {
+                    Some(action) => format!(
+                        "during action {} ({action})",
+                        reached.load(Ordering::Relaxed)
+                    ),
+                    None => "while the page was loading".to_owned(),
+                };
+                Err(EngineError::Failed(format!(
+                    "the visit was stopped after {seconds} s, {during}: nothing is returned"
+                )))
+            }
+            other => other,
+        }
     }
 
     /// Displays the page and returns what it looks like.
@@ -211,13 +252,14 @@ impl ChromeFetcher {
             Some(session) => session,
             None => Session::launch(self.proxy.as_ref()).await?,
         };
-        let outcome =
-            match tokio::time::timeout(limit, in_gated_tab(&session.browser, self.policy, job))
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => Err(EngineError::Timeout(limit.as_secs())),
-            };
+        let outcome = tokio::select! {
+            read = tokio::time::timeout(limit, in_gated_tab(&session.browser, self.policy, job)) => {
+                read.unwrap_or(Err(EngineError::Timeout(limit.as_secs())))
+            }
+            () = self.stopping.notified() => {
+                Err(EngineError::Unavailable("the server is stopping".to_owned()))
+            }
+        };
         // A Chrome that failed or hung is not trusted with the next page.
         match &outcome {
             Ok(_) | Err(EngineError::Guard(_)) | Err(EngineError::Empty) => *slot = Some(session),
@@ -228,6 +270,8 @@ impl ChromeFetcher {
 
     /// Quits Chrome and removes its profile. Called once, when the server stops.
     pub async fn shutdown(&self) {
+        // The page being read gives up, which closes its Chrome and frees the lock below.
+        self.stopping.notify_waiters();
         if let Some(session) = self.session.lock().await.take() {
             session.close().await;
         }
@@ -244,6 +288,8 @@ impl Session {
             .user_data_dir(&profile)
             .window_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
             .launch_timeout(LAUNCH_TIMEOUT);
+        // A page gets one tab: what it opens beside it would load outside the request gate.
+        config = config.arg("block-new-web-contents");
         // Without its credentials: Chrome asks for them page by page, see `open`.
         if let Some(proxy) = proxy {
             config = config.arg(("proxy-server", proxy.server().as_str()));
@@ -258,6 +304,24 @@ impl Session {
         // The handler drives every exchange with Chrome. A message it cannot decode
         // (a CDP event newer than the library) is not a reason to stop driving.
         let events = tokio::spawn(async move { while handler.next().await.is_some() {} });
+        // A click must never write a file on this machine.
+        let refused = browser
+            .execute(SetDownloadBehaviorParams::new(
+                SetDownloadBehaviorBehavior::Deny,
+            ))
+            .await;
+        if let Err(error) = refused {
+            let mut browser = browser;
+            if browser.close().await.is_err() {
+                browser.kill().await;
+            }
+            let _exit = browser.wait().await;
+            events.abort();
+            let _removed = tokio::fs::remove_dir_all(&profile).await;
+            return Err(EngineError::Unavailable(format!(
+                "Chrome would not refuse downloads: {error}"
+            )));
+        }
         Ok(Self {
             browser,
             events,
@@ -285,8 +349,10 @@ async fn in_gated_tab<T>(
 ) -> Result<T, EngineError> {
     let page = browser.new_page("about:blank").await.map_err(failed)?;
     let gate = spawn_request_gate(&page, policy).await?;
+    let dialogs = spawn_dialog_dismisser(&page).await?;
     let outcome = job(&page).await;
     gate.abort();
+    dialogs.abort();
     // The tab is gone with the browser at the latest; a failed close changes nothing for the caller.
     let _closed = page.close().await;
     outcome
@@ -330,6 +396,7 @@ async fn visit_page(
     proxy: Option<&Proxy>,
     actions: &[Action],
     shot: Option<Shot>,
+    reached: &AtomicUsize,
 ) -> Result<Visit, EngineError> {
     if let Some(shot) = shot {
         resize(page, shot.width, shot.height).await?;
@@ -338,6 +405,7 @@ async fn visit_page(
 
     let mut focused: Option<Element> = None;
     for (index, action) in actions.iter().enumerate() {
+        reached.store(index + 1, Ordering::Relaxed);
         perform(page, action, &mut focused)
             .await
             .map_err(|reason| {
@@ -382,22 +450,34 @@ async fn perform(
         }
         Action::Type { selector, text } => {
             let element = find(page, selector).await?;
-            let secret = element
-                .call_js_fn(SECRET_FIELD, false)
-                .await
-                .map_err(said)?
-                .result
-                .value
-                .and_then(|value| value.as_bool());
-            if secret != Some(false) {
-                return Err(
-                    "this is a password, payment or one-time-code field: deepcrawl does not type into those"
-                        .to_owned(),
-                );
-            }
             element.scroll_into_view().await.map_err(said)?;
             element.click().await.map_err(said)?;
-            element.type_str(text).await.map_err(said)?;
+            // Judged after the click, on what has the focus: that is where the text goes.
+            let focus: String = page
+                .evaluate(FOCUSED_FIELD)
+                .await
+                .map_err(said)?
+                .into_value()
+                .map_err(|error| error.to_string())?;
+            match focus.as_str() {
+                "text" => {}
+                "secret" => {
+                    return Err(
+                        "the text would go into a password, payment or one-time-code field: deepcrawl does not type into those"
+                            .to_owned(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "clicking it does not put the cursor in a text field of this page"
+                            .to_owned(),
+                    );
+                }
+            }
+            // Inserted as text, not key by key: accents and other alphabets go through.
+            page.execute(InsertTextParams::new(text.as_str()))
+                .await
+                .map_err(said)?;
             *focused = Some(element);
         }
         Action::Press(key) => {
@@ -566,6 +646,30 @@ async fn settle(page: &Page) {
     }
 }
 
+/// Answers the dialogs a page opens (alert, confirm, prompt), which would otherwise
+/// freeze it until the visit runs out of time. A question is answered no; leaving a
+/// page that asks to be kept open is allowed.
+async fn spawn_dialog_dismisser(page: &Page) -> Result<JoinHandle<()>, EngineError> {
+    let mut opened = page
+        .event_listener::<EventJavascriptDialogOpening>()
+        .await
+        .map_err(failed)?;
+    let page = page.clone();
+    Ok(tokio::spawn(async move {
+        while let Some(dialog) = opened.next().await {
+            let leave = dialog.r#type == DialogType::Beforeunload;
+            // Chrome no longer listens: the page was closed, there is nothing more to answer.
+            if page
+                .execute(HandleJavaScriptDialogParams::new(leave))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }))
+}
+
 /// Answers every request Chrome is about to send: public addresses go through, the rest fail.
 ///
 /// This is what applies the address policy to redirects, frames and subresources,
@@ -701,9 +805,12 @@ mod tests {
             Action::WaitFor("#details".to_owned()),
             Action::Type {
                 selector: "#search".to_owned(),
-                text: "mechanical keyboard".to_owned(),
+                text: "clavier mécanique à 89 € ? Ça, oui".to_owned(),
             },
             Action::Press("Enter".to_owned()),
+            // A dialog is answered and a link that opens a tab is kept in none: neither stops the visit.
+            Action::Click("#ask".to_owned()),
+            Action::Click("#popup".to_owned()),
             Action::ScrollToBottom,
             Action::Wait(Duration::from_millis(50)),
         ])
@@ -711,7 +818,11 @@ mod tests {
         .expect("every action can be done");
         let html = visited.page.html;
         assert!(html.contains("Shown after the click."), "{html}");
-        assert!(html.contains("Searched: mechanical keyboard"), "{html}");
+        assert!(
+            html.contains("Searched: clavier mécanique à 89 € ? Ça, oui"),
+            "{html}"
+        );
+        assert!(html.contains("After the dialog."), "{html}");
         assert!(visited.page.final_url.path().ends_with("/interactive"));
     }
 
@@ -729,7 +840,17 @@ mod tests {
             "action 2 (click \"#nowhere\") failed: no element matches on the page as it is now"
         );
 
-        for field in ["#password", "#card", "#code"] {
+        // The field itself, then the ways round it: its label, a wrapper that gives it the
+        // focus, a text field that is a password by its name, a field that hands the focus on.
+        for field in [
+            "#password",
+            "#card",
+            "#code",
+            "#label",
+            "#wrapper",
+            "#plain",
+            "#trap",
+        ] {
             let secret = visit(&[Action::Type {
                 selector: field.to_owned(),
                 text: "hunter2".to_owned(),
@@ -743,6 +864,19 @@ mod tests {
             );
             assert!(!said.contains("hunter2"), "{said}");
         }
+
+        let nowhere = visit(&[Action::Type {
+            selector: "#prose".to_owned(),
+            text: "hello".to_owned(),
+        }])
+        .await
+        .expect_err("a paragraph takes no text");
+        assert!(
+            nowhere
+                .to_string()
+                .ends_with("clicking it does not put the cursor in a text field of this page"),
+            "{nowhere}"
+        );
     }
 
     #[tokio::test]

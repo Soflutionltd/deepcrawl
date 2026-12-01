@@ -197,6 +197,13 @@ pub(crate) mod test_server {
         <input id="password" type="password">
         <input id="card" type="text" autocomplete="cc-number">
         <input id="code" type="text" autocomplete="one-time-code">
+        <label id="label" for="password">Password</label>
+        <div id="wrapper" onclick="document.getElementById('password').focus()">Sign in here</div>
+        <input id="plain" type="text" name="user_password">
+        <input id="trap" type="text" onfocus="document.getElementById('password').focus()">
+        <p id="prose">Nothing to type in here.</p>
+        <button id="ask" onclick="alert('Are you there?'); document.getElementById('slot').innerHTML = '<p id=after>After the dialog.</p>'">Ask</button>
+        <a id="popup" href="/final" target="_blank">Open beside</a>
         <div style="height: 3000px"></div><p>Bottom of the page.</p>
         </body></html>"#;
     /// Not valid text: a file must come out of a clone byte for byte.
