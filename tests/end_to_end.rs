@@ -10,7 +10,7 @@ use serde_json::json;
 use support::{Client, SERVER};
 
 #[test]
-fn the_server_introduces_itself_and_lists_its_seven_tools() {
+fn the_server_introduces_itself_and_lists_its_eight_tools() {
     let mut client = Client::start();
     let listed = client.request("tools/list", json!({}));
     let mut names: Vec<&str> = listed["result"]["tools"]
@@ -23,6 +23,7 @@ fn the_server_introduces_itself_and_lists_its_seven_tools() {
     assert_eq!(
         names,
         [
+            "deepcrawl_batch",
             "deepcrawl_clone",
             "deepcrawl_crawl",
             "deepcrawl_extract",
@@ -54,6 +55,10 @@ fn every_tool_refuses_an_address_of_this_machine() {
             json!({ "url": "http://localhost:9/", "jsRender": true }),
         ),
         ("deepcrawl_map", json!({ "url": "http://127.0.0.1:9/" })),
+        (
+            "deepcrawl_batch",
+            json!({ "urls": ["http://127.0.0.1:9/", "http://10.0.0.1/"] }),
+        ),
         ("deepcrawl_crawl", json!({ "url": "http://[::1]:9/" })),
         (
             "deepcrawl_clone",

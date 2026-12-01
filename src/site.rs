@@ -337,6 +337,42 @@ impl Site {
         })
     }
 
+    /// Reads the pages asked for, a few at a time, and answers in the order asked.
+    /// A page not started when the time is up is answered with that reason.
+    pub async fn read_many(
+        &self,
+        urls: &[String],
+        options: ExtractOptions,
+        start: Start,
+    ) -> Vec<Result<Reading, String>> {
+        let deadline = Instant::now() + CRAWL_BUDGET;
+        let mut readings = Vec::with_capacity(urls.len());
+        for group in urls.chunks(CRAWL_CONCURRENCY) {
+            if Instant::now() >= deadline {
+                readings.extend(group.iter().map(|url| {
+                    Err(format!(
+                        "{url}: not read, the call stopped starting pages after {} s",
+                        CRAWL_BUDGET.as_secs()
+                    ))
+                }));
+                continue;
+            }
+            let read = join_all(
+                group
+                    .iter()
+                    .map(|url| self.ladder.read(url, options, start)),
+            )
+            .await;
+            readings.extend(group.iter().zip(read).map(|(url, outcome)| {
+                outcome.map_err(|error| match error {
+                    unreadable @ ReadError::Unreadable { .. } => unreadable.to_string(),
+                    refusal => format!("{url}: {refusal}"),
+                })
+            }));
+        }
+        readings
+    }
+
     async fn read_page(
         &self,
         page: &Url,

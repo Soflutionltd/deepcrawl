@@ -22,7 +22,7 @@ use crate::fetch::chrome::{
 use crate::fetch::http::ClientError;
 use crate::fetch::ladder::{Ladder, Reading, Start};
 use crate::proxy::Proxy;
-use crate::site::{CRAWL_BUDGET, Crawl, CrawlRequest, Site, SiteMap};
+use crate::site::{CRAWL_BUDGET, Crawl, CrawlRequest, CrawledPage, Site, SiteMap};
 
 const SERVER_NAME: &str = "deepcrawl-mcp";
 const LISTED_LINKS: usize = 50;
@@ -42,6 +42,7 @@ const DATA_OPTIONS: ExtractOptions = ExtractOptions {
     include_links: false,
     include_images: false,
 };
+const MAX_BATCH_URLS: usize = 20;
 const MAX_ACTIONS: usize = 20;
 const MAX_TYPED_CHARS: usize = 500;
 const MAX_WAIT_MILLISECONDS: u64 = 10_000;
@@ -68,7 +69,9 @@ const MAX_IMAGE_CHARS: usize = 5_000_000;
 const INSTRUCTIONS: &str = "deepcrawl reads public web pages without an API key and returns them as markdown. \
 It keeps no cookies from one call to the next and never logs in, so it cannot read pages behind a login; use a browser tool for those. \
 Every tool only reads, except deepcrawl_clone, which writes files, and deepcrawl_interact, which can click and type on a page.\n\
-Usual order: deepcrawl_scrape for one page; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
+Usual order: deepcrawl_scrape for one page; deepcrawl_batch for several pages whose addresses you already have; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
+deepcrawl_batch reads up to 20 pages in one call, four at a time, on any sites, and returns them in the order asked. The 60000 characters of one result are shared between the pages, short pages whole first: \
+for many long pages ask for fewer at a time, or read the one you need with deepcrawl_scrape. A page that could not be read is listed with the reason and does not fail the others; no page is started after 90 seconds.\n\
 deepcrawl_extract returns the data of one page as JSON instead of its text: what the page declares about itself (title, description, canonical address, language, Open Graph and Twitter tags), its schema.org JSON-LD blocks (products, prices, articles, events, when the site publishes them), \
 and, with selectors, the fields you point at: {\"prices\": \".product .price\", \"links\": \".product a@href\"} gives every match in page order, as text, or as an attribute after @. \
 Each element found gives one value, an empty one when it has no text or lacks the attribute, so fields read side by side stay in step. \
@@ -275,6 +278,27 @@ pub struct InteractRequest {
     pub screenshot: Option<bool>,
     #[schemars(description = "Nombre maximal de caractères de markdown retournés (défaut: 60000)")]
     pub max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRequest {
+    #[schemars(description = "URLs des pages à lire, 1 à 20 (http ou https, internet public)")]
+    pub urls: Vec<String>,
+    #[schemars(
+        description = "Garder l'article et retirer navigation et pied de page quand la page a un article (défaut: true)"
+    )]
+    pub main_content_only: Option<bool>,
+    #[schemars(
+        description = "Nombre maximal de caractères de markdown retournés par page (défaut: sans limite propre). Le résultat entier ne dépasse pas 60000 caractères de texte, partagés entre les pages"
+    )]
+    pub max_chars_per_page: Option<usize>,
+    #[schemars(description = "Lister les URLs des images de chaque page (défaut: false)")]
+    pub include_images: Option<bool>,
+    #[schemars(
+        description = "Lire chaque page directement avec un moteur qui exécute le JavaScript: bien plus lent (défaut: false)"
+    )]
+    pub js_render: Option<bool>,
 }
 
 /// How much of each crawled page is shown.
@@ -503,6 +527,52 @@ impl Deepcrawl {
             Err(error) => {
                 CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {error}"))])
             }
+        }
+    }
+
+    #[tool(
+        name = "deepcrawl_batch",
+        description = "Lit plusieurs pages web publiques en un seul appel, en parallèle, et retourne chacune en markdown dans l'ordre demandé. Pour des pages dont on connaît déjà les adresses, sur un ou plusieurs sites. Une page illisible est signalée sans faire échouer les autres. Sans clé d'API.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn batch(&self, Parameters(request): Parameters<BatchRequest>) -> CallToolResult {
+        let view = CrawlView {
+            max_chars_per_page: request.max_chars_per_page.unwrap_or(DEFAULT_MAX_CHARS),
+            include_images: request.include_images.unwrap_or(false),
+            max_pages: request.urls.len(),
+        };
+        let refusal = if !(1..=MAX_BATCH_URLS).contains(&request.urls.len()) {
+            Some(format!(
+                "urls must hold between 1 and {MAX_BATCH_URLS} addresses, got {}",
+                request.urls.len()
+            ))
+        } else if view.max_chars_per_page == 0 {
+            Some("maxCharsPerPage must be at least 1".to_owned())
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return CallToolResult::error(vec![ContentBlock::text(format!("Erreur: {refusal}"))]);
+        }
+        let options = ExtractOptions {
+            main_content_only: request.main_content_only.unwrap_or(true),
+            include_links: false,
+            include_images: view.include_images,
+        };
+        let start = if request.js_render.unwrap_or(false) {
+            Start::Browser
+        } else {
+            Start::Request
+        };
+        let readings = self.site.read_many(&request.urls, options, start).await;
+        let rendered = render_batch(readings, view);
+        if rendered.read == 0 {
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "Erreur: {}",
+                rendered.text
+            ))])
+        } else {
+            CallToolResult::success(vec![ContentBlock::text(rendered.text)])
         }
     }
 
@@ -1093,8 +1163,46 @@ fn render_crawl(crawl: &Crawl, view: CrawlView) -> String {
         sections.push(summary.join("\n"));
     }
 
-    let headers: Vec<String> = crawl
-        .pages
+    render_pages(&mut sections, &crawl.pages, &crawl.failures, view);
+    sections.join("\n\n")
+}
+
+/// The text of a batch, and how many of its pages were read.
+struct Batch {
+    text: String,
+    read: usize,
+}
+
+fn render_batch(readings: Vec<Result<Reading, String>>, view: CrawlView) -> Batch {
+    let asked = readings.len();
+    let mut pages = Vec::new();
+    let mut failures = Vec::new();
+    for reading in readings {
+        match reading {
+            Ok(reading) => pages.push(CrawledPage {
+                reading,
+                from_cache: false,
+            }),
+            Err(reason) => failures.push(reason),
+        }
+    }
+    let mut sections = vec![format!("# Batch: {} of {asked} pages read", pages.len())];
+    render_pages(&mut sections, &pages, &failures, view);
+    Batch {
+        text: sections.join("\n\n"),
+        read: pages.len(),
+    }
+}
+
+/// The pages read by one call, each under its title, sharing what one result may carry,
+/// then the pages that could not be read.
+fn render_pages(
+    sections: &mut Vec<String>,
+    pages: &[CrawledPage],
+    failures: &[String],
+    view: CrawlView,
+) {
+    let headers: Vec<String> = pages
         .iter()
         .map(|page| {
             let extracted = &page.reading.extracted;
@@ -1119,8 +1227,7 @@ fn render_crawl(crawl: &Crawl, view: CrawlView) -> String {
             .map(|header| header.chars().count())
             .sum::<usize>(),
     );
-    let totals: Vec<usize> = crawl
-        .pages
+    let totals: Vec<usize> = pages
         .iter()
         .map(|page| page.reading.extracted.markdown.chars().count())
         .collect();
@@ -1129,9 +1236,7 @@ fn render_crawl(crawl: &Crawl, view: CrawlView) -> String {
         .map(|total| (*total).min(view.max_chars_per_page))
         .collect();
     let shares = share(budget, &wanted);
-    for (((page, mut section), total), shown) in
-        crawl.pages.iter().zip(headers).zip(totals).zip(shares)
-    {
+    for (((page, mut section), total), shown) in pages.iter().zip(headers).zip(totals).zip(shares) {
         let extracted = &page.reading.extracted;
         if shown > 0 {
             let excerpt: String = extracted.markdown.chars().take(shown).collect();
@@ -1153,14 +1258,13 @@ fn render_crawl(crawl: &Crawl, view: CrawlView) -> String {
         sections.push(section);
     }
 
-    if !crawl.failures.is_empty() {
+    if !failures.is_empty() {
         sections.push(format!(
             "---\n## Not read ({})\n{}",
-            crawl.failures.len(),
-            bullet_list(&crawl.failures)
+            failures.len(),
+            bullet_list(failures)
         ));
     }
-    sections.join("\n\n")
 }
 
 /// Splits `budget` between pages that each want some of it: the pages wanting least are
@@ -1383,6 +1487,30 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_gives_its_pages_in_order_and_lists_those_it_could_not_read() {
+        let mut second = reading(0);
+        second.extracted.title = "Pricing".to_owned();
+        let batch = render_batch(
+            vec![
+                Ok(reading(0)),
+                Err("https://example.org/gone could not be read (http: HTTP 404)".to_owned()),
+                Ok(second),
+            ],
+            CrawlView {
+                max_chars_per_page: 100,
+                ..VIEW
+            },
+        );
+        assert_eq!(batch.read, 2);
+        assert_eq!(
+            batch.text,
+            "# Batch: 2 of 3 pages read\n\n---\n## Guide\n**URL:** https://example.org/guide\n**Engine:** moli\n\nBody text.\n\n---\n## Pricing\n**URL:** https://example.org/guide\n**Engine:** moli\n\nBody text.\n\n---\n## Not read (1)\n- https://example.org/gone could not be read (http: HTTP 404)"
+        );
+        let nothing = render_batch(vec![Err("https://example.org/a: refused".to_owned())], VIEW);
+        assert_eq!(nothing.read, 0);
+    }
+
+    #[test]
     fn a_doubtful_reading_is_announced_before_its_text() {
         let mut doubtful = reading(0);
         doubtful.caveat = Some("only 10 characters were read".to_owned());
@@ -1488,6 +1616,7 @@ mod tests {
         assert_eq!(
             tools,
             [
+                "deepcrawl_batch",
                 "deepcrawl_clone",
                 "deepcrawl_crawl",
                 "deepcrawl_extract",
