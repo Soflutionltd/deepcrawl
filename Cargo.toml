@@ -13,6 +13,7 @@ path = "src/main.rs"
 # The crates shared with Moli (futures, serde, tokio and the like) ask for a major version
 # only: Cargo.lock keeps them at the versions Moli was released and tested with.
 [dependencies]
+base64 = "0.22"
 chromiumoxide = "0.9.1"
 clap = "4"
 dom_smoothie = "0.20.0"
@@ -34,6 +35,9 @@ sha2 = "0.11"
 spider = { version = "2.54.3", default-features = false, features = ["sync", "encoding", "reqwest_native_tls_native_roots"] }
 texting_robots = "0.2.2"
 thiserror = "2"
+# The versions the HTTP client already brings in: nothing more is compiled.
+tokio-rustls = "0.26"
+webpki-roots = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "process", "signal", "sync", "fs"] }
 # Not above the version of the copy Moli patches in, below.
 url = "2.5.8"

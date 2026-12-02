@@ -126,6 +126,7 @@ async fn news(ladder: &Ladder, asked: &Asked<'_>) -> Result<Found, String> {
         .http()
         .fetch_raw(&address)
         .await
+        .map(|(feed, _)| feed)
         .map_err(|error| refused(error.to_string()))?;
     let hits = read_bing_news(&String::from_utf8_lossy(&feed)).map_err(refused)?;
     Ok(Found {

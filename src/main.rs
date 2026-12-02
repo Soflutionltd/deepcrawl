@@ -4,6 +4,7 @@
 //! server with [`fetch::moli::ENGINE_ARGUMENT`] first, it is the browser engine reading
 //! one page; with [`pdf::READER_ARGUMENT`], it reads one PDF from its input.
 
+mod budget;
 mod cache;
 mod clone;
 mod data;
@@ -67,7 +68,9 @@ async fn run() -> Result<Ended, Box<dyn std::error::Error>> {
     // A proxy that cannot be used stops the server here, with the reason: reading
     // without it would send requests from an address the user meant to keep out of them.
     let proxy = proxy::Proxy::from_environment(guard::AddressPolicy::PublicOnly).await?;
-    let server = mcp::Deepcrawl::new(proxy)?;
+    // A limit that cannot be read stops the server too: a typo must never lift one.
+    let limits = budget::Limits::from_environment()?;
+    let server = mcp::Deepcrawl::new(proxy, limits)?;
     // A host ends a server by closing its input, or by asking the process to stop,
     // which it may do before it has said anything.
     let stop = asked_to_stop();

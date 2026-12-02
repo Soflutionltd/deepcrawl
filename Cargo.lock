@@ -1495,6 +1495,7 @@ checksum = "da220af51a1a335e9a930beaaef53d261e41ea9eecfb3d973a3ddae1a7284b9c"
 name = "deepcrawl"
 version = "2.0.0-beta.1"
 dependencies = [
+ "base64 0.22.1",
  "chromiumoxide",
  "clap",
  "dom_smoothie",
@@ -1515,7 +1516,9 @@ dependencies = [
  "texting_robots",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-rustls",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -6039,6 +6042,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",

@@ -24,7 +24,7 @@ const ASSET_CONCURRENCY: usize = 6;
 /// A clone stops downloading after this long, so the call returns before a client gives up on it.
 pub const CLONE_BUDGET: Duration = Duration::from_secs(150);
 const MAX_ASSETS: usize = 1500;
-const MAX_ASSET_BYTES: usize = 30 * 1024 * 1024;
+const MAX_ASSET_BYTES: u64 = 30 * 1024 * 1024;
 const MAX_SEGMENT_LENGTH: usize = 100;
 /// Left in a folder a clone was written to: a later clone may write there again.
 const MARKER: &str = ".deepcrawl-clone";
@@ -337,12 +337,6 @@ impl Store<'_> {
                         self.reused += 1;
                         self.files.insert(address.to_string(), Some(file));
                     }
-                    Fetched::Downloaded(bytes) if bytes.len() > MAX_ASSET_BYTES => {
-                        self.failures.push(format!(
-                            "{address}: larger than {} MB, not copied",
-                            MAX_ASSET_BYTES / 1024 / 1024
-                        ));
-                    }
                     Fetched::Downloaded(bytes) if kind == Kind::Stylesheet => {
                         let css = String::from_utf8_lossy(&bytes).into_owned();
                         rewrite_css(&css, &address, &mut |reference, kind| {
@@ -397,7 +391,14 @@ impl Store<'_> {
                 return Fetched::AlreadyThere;
             }
         }
-        match self.site.ladder().http().fetch_raw(address).await {
+        // A file larger than the limit is dropped while it downloads, and listed as not copied.
+        match self
+            .site
+            .ladder()
+            .http()
+            .fetch_file(address, MAX_ASSET_BYTES)
+            .await
+        {
             Ok(bytes) => Fetched::Downloaded(bytes),
             Err(error) => Fetched::Failed(error.to_string()),
         }

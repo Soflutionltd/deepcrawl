@@ -3,15 +3,21 @@
 use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{RoleServer, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::budget::{Budget, Limits};
 use crate::cache::{Cache, RETENTION};
 use crate::clone::{CLONE_BUDGET, CloneReport, CloneRequest, clone_site};
 use crate::data::{self, PageData};
@@ -456,12 +462,14 @@ pub struct Deepcrawl {
     site: Arc<Site>,
     /// `None` when this system has no cache directory to keep references in.
     tracker: Option<Tracker>,
+    /// How much one response and one tool call may download.
+    limits: Limits,
     tool_router: ToolRouter<Self>,
 }
 
 impl Deepcrawl {
     /// The server, every engine going through the proxy when there is one.
-    pub fn new(proxy: Option<Proxy>) -> Result<Self, ClientError> {
+    pub fn new(proxy: Option<Proxy>, limits: Limits) -> Result<Self, ClientError> {
         let ladder = Arc::new(Ladder::with_proxy(proxy)?);
         let cache = Cache::locate();
         Ok(Self {
@@ -470,6 +478,7 @@ impl Deepcrawl {
                 .map(|cache| Tracker::at(cache.tracked_directory())),
             site: Arc::new(Site::new(Arc::clone(&ladder), cache)),
             ladder,
+            limits,
             tool_router: Self::tool_router(),
         })
     }
@@ -1414,6 +1423,18 @@ impl ServerHandler for Deepcrawl {
             .with_server_info(Implementation::new(SERVER_NAME, env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
     }
+
+    /// Runs a tool with a download budget of its own, which every engine draws from.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        let call = ToolCallContext::new(self, request, context);
+        Budget::new(self.limits)
+            .scope(self.tool_router.call(call))
+            .await
+    }
 }
 
 /// The line that follows the engine of a reading no engine confirmed; empty otherwise.
@@ -2128,7 +2149,7 @@ mod tests {
 
     #[test]
     fn the_server_announces_its_tool_and_identity() {
-        let server = Deepcrawl::new(None).expect("the server builds");
+        let server = Deepcrawl::new(None, Limits::default()).expect("the server builds");
         let info = server.get_info();
         assert_eq!(info.server_info.name, SERVER_NAME);
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));

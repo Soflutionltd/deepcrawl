@@ -632,18 +632,24 @@ impl Site {
             return Robots::allow_all();
         };
         match self.ladder.http().fetch_raw(&address).await {
-            Ok(bytes) => Robots::parse(&bytes),
-            Err(_) => Robots::allow_all(),
+            // The rules of another site, reached by a redirect, are not the rules of this one.
+            Ok((bytes, served_from)) if page_of_site(served_from.as_str(), site).is_some() => {
+                Robots::parse(&bytes)
+            }
+            Ok(_) | Err(_) => Robots::allow_all(),
         }
     }
 
     async fn read_sitemap(&self, address: &Url) -> Result<sitemap::Sitemap, String> {
-        let bytes = self
+        let (bytes, served_from) = self
             .ladder
             .http()
             .fetch_raw(address)
             .await
             .map_err(|error| error.to_string())?;
+        if page_of_site(served_from.as_str(), address).is_none() {
+            return Err(format!("redirected off the site, to {served_from}"));
+        }
         sitemap::parse(&bytes).map_err(|error| error.to_string())
     }
 }
@@ -1240,6 +1246,24 @@ pub(crate) mod tests {
             .expect("the site is mapped");
         assert_eq!(map.urls.len(), 2);
         assert_eq!(map.found, 6);
+    }
+
+    #[tokio::test]
+    async fn a_sitemap_served_from_another_site_is_not_read() {
+        let old_origin = spawn_moved_site().await;
+        let ladder =
+            Ladder::request_only(AddressPolicy::PublicAndLoopback).expect("the ladder builds");
+        let site = Site::new(Arc::new(ladder), None);
+        let sitemap =
+            Url::parse(&format!("{old_origin}/sitemap.xml")).expect("test address parses");
+        let refusal = site
+            .read_sitemap(&sitemap)
+            .await
+            .expect_err("the address redirects to another host");
+        assert!(
+            refusal.starts_with("redirected off the site, to http://localhost"),
+            "got {refusal}"
+        );
     }
 
     #[tokio::test]

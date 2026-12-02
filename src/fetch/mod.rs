@@ -1,6 +1,7 @@
 //! The ways deepcrawl can obtain a page, from the cheapest to the heaviest.
 
 pub mod chrome;
+pub mod gate;
 pub mod http;
 pub mod ladder;
 pub mod moli;
@@ -10,6 +11,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::budget::BudgetError;
 use crate::guard::GuardError;
 
 /// What read a page.
@@ -49,6 +51,9 @@ pub enum EngineError {
     /// The address is off limits: no other engine may be tried.
     #[error(transparent)]
     Guard(#[from] GuardError),
+    /// More than this server reads: a heavier engine would only download it again.
+    #[error(transparent)]
+    TooLarge(#[from] BudgetError),
     #[error("not available ({0})")]
     Unavailable(String),
     #[error("{0}")]

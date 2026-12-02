@@ -2,9 +2,12 @@
 //! then Moli, then Chrome. An engine is only tried when the one before it failed
 //! or came back with a page that does not look like the real content.
 
+use std::sync::Arc;
+
 use url::Url;
 
 use super::chrome::{Action, ChromeFetcher, Screenshot, Shot};
+use super::gate::Gate;
 use super::http::{ClientError, Fetched, HttpFetcher};
 use super::moli::MoliFetcher;
 use super::{Engine, EngineError};
@@ -198,13 +201,17 @@ fn judge(markdown: &str) -> Quality {
     }
 }
 
-/// True when the server itself said the page does not exist.
+/// True when no heavier engine should be tried: the server itself said the page does
+/// not exist, or the page is more than this server reads.
 ///
 /// Chrome does not report the status of what it loads: asked for such a page, it would
 /// bring back the site's "not found" page and pass it off as the content. Blocking
 /// layers answer 403, 429 or 503, which still send the request to the next engine.
 fn page_is_gone(error: &EngineError) -> bool {
-    matches!(error, EngineError::Status(404 | 410))
+    matches!(
+        error,
+        EngineError::Status(404 | 410) | EngineError::TooLarge(_)
+    )
 }
 
 /// True when a heavier engine saw clearly more of a thin page than the engine before it.
@@ -230,11 +237,14 @@ impl Ladder {
     /// The ladder of the server: public addresses only, through the proxy when there is one.
     pub fn with_proxy(proxy: Option<Proxy>) -> Result<Self, ClientError> {
         let policy = AddressPolicy::PublicOnly;
+        let http = HttpFetcher::with_proxy(policy, proxy.as_ref())?;
+        // The browser engines reach the web, and the proxy when there is one, through the gate.
+        let gate = Arc::new(Gate::new(policy, proxy));
         Ok(Self {
             policy,
-            http: HttpFetcher::with_proxy(policy, proxy.as_ref())?,
-            moli: MoliFetcher::embedded(policy, proxy.clone()),
-            chrome: Some(ChromeFetcher::new(policy, proxy)),
+            http,
+            moli: MoliFetcher::embedded(policy, Arc::clone(&gate)),
+            chrome: Some(ChromeFetcher::new(policy, gate)),
             pdf: PdfReader::embedded(),
         })
     }

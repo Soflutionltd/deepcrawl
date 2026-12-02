@@ -3,15 +3,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use spider::page::{Page, validate_empty};
+use spider::page::validate_empty;
+use spider::reqwest::StatusCode;
 use spider::reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
 use spider::reqwest::redirect::Policy;
 use spider::{Client, ClientBuilder};
 use url::Url;
 
 use super::{Engine, EngineError, FetchedPage};
+use crate::budget::{Budget, BudgetError};
 use crate::guard::{AddressPolicy, GuardError, GuardedResolver, check_host, check_url};
-use crate::pdf::looks_like_pdf;
+use crate::pdf::{MAX_PDF_BYTES, looks_like_pdf};
 use crate::proxy::Proxy;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -32,6 +34,26 @@ pub enum Fetched {
         bytes: Vec<u8>,
         final_url: Url,
     },
+}
+
+/// What the server sent, read no further than the limit of its kind.
+struct Answer {
+    status: StatusCode,
+    final_url: Url,
+    bytes: Vec<u8>,
+}
+
+impl Answer {
+    /// The bytes of a file that was served; an error for a refusal or for nothing at all.
+    fn into_file(self) -> Result<Vec<u8>, EngineError> {
+        if !self.status.is_success() {
+            return Err(EngineError::Status(self.status.as_u16()));
+        }
+        if self.bytes.is_empty() {
+            return Err(EngineError::Empty);
+        }
+        Ok(self.bytes)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,64 +138,108 @@ impl HttpFetcher {
 
     /// Fetches what is at the address: a page, or the PDF document served there.
     pub async fn fetch_any(&self, url: &Url) -> Result<Fetched, EngineError> {
-        // A literal address never goes through the resolver, so it is checked here.
-        check_url(url, self.policy)?;
-        let page = Page::new_page(url.as_str(), &self.client).await;
-        let final_url = || {
-            Url::parse(page.get_url_final())
-                .map_err(|_| GuardError::Invalid(page.get_url_final().to_owned()))
-        };
+        let page_limit = Budget::current().response_limit();
+        // A document is allowed more than a page: which one this is shows in its first bytes.
+        let answer = self
+            .get(url, |start| {
+                if looks_like_pdf(start) {
+                    page_limit.max(MAX_PDF_BYTES as u64)
+                } else {
+                    page_limit
+                }
+            })
+            .await?;
         // Without a proxy the resolver saw every name on the way. Behind one it saw none:
         // where the redirects ended is at least checked against what this machine resolves.
         if self.proxied {
-            check_host(&final_url()?, self.policy).await?;
+            check_host(&answer.final_url, self.policy).await?;
         }
-        if let Some(bytes) = page.get_bytes().filter(|bytes| looks_like_pdf(bytes))
-            && page.status_code.is_success()
-        {
+        if answer.status.is_success() && looks_like_pdf(&answer.bytes) {
             return Ok(Fetched::Pdf {
-                bytes: bytes.to_vec(),
-                final_url: final_url()?,
+                bytes: answer.bytes,
+                final_url: answer.final_url,
             });
         }
-        let html = page.get_html();
-
-        if let Some(reason) = page.error_status.as_ref().filter(|_| html.is_empty()) {
-            return Err(EngineError::Failed(reason.clone()));
+        if !answer.status.is_success() {
+            return Err(EngineError::Status(answer.status.as_u16()));
         }
-        // Checked before the status: spider relabels a successful answer without content as 504.
+        let html = match String::from_utf8(answer.bytes) {
+            Ok(text) => text,
+            Err(other_encoding) => {
+                spider::auto_encoder::auto_encode_bytes(other_encoding.as_bytes())
+            }
+        };
         if is_blank(&html) {
             return Err(EngineError::Empty);
-        }
-        if !page.status_code.is_success() {
-            return Err(EngineError::Status(page.status_code.as_u16()));
         }
 
         Ok(Fetched::Page(FetchedPage {
             html,
-            final_url: final_url()?,
+            final_url: answer.final_url,
             engine: Engine::Http,
         }))
     }
 
-    /// Fetches a document that is not a page (robots.txt, a sitemap) as the bytes the server sent.
-    pub async fn fetch_raw(&self, url: &Url) -> Result<Vec<u8>, EngineError> {
-        check_url(url, self.policy)?;
-        let page = Page::new_page(url.as_str(), &self.client).await;
-        let bytes = page.get_bytes().unwrap_or_default();
-
-        if let Some(reason) = page.error_status.as_ref().filter(|_| bytes.is_empty()) {
-            return Err(EngineError::Failed(reason.clone()));
-        }
-        // Checked before the status, for the reason given in `fetch`.
-        if bytes.is_empty() {
-            return Err(EngineError::Empty);
-        }
-        if !page.status_code.is_success() {
-            return Err(EngineError::Status(page.status_code.as_u16()));
-        }
-        Ok(bytes.to_vec())
+    /// Fetches a document that is not a page (robots.txt, a sitemap) as the bytes the
+    /// server sent, with the address its redirects ended at.
+    pub async fn fetch_raw(&self, url: &Url) -> Result<(Vec<u8>, Url), EngineError> {
+        let answer = self
+            .get(url, |_| Budget::current().response_limit())
+            .await?;
+        let final_url = answer.final_url.clone();
+        Ok((answer.into_file()?, final_url))
     }
+
+    /// Fetches a file as the bytes the server sent, `limit` bytes at most.
+    pub async fn fetch_file(&self, url: &Url, limit: u64) -> Result<Vec<u8>, EngineError> {
+        self.get(url, |_| limit).await?.into_file()
+    }
+
+    /// One request, its body read as it arrives and dropped once it passes the limit
+    /// `limit_of` gives for what was read so far. Every byte counts against the tool call.
+    async fn get(&self, url: &Url, limit_of: impl Fn(&[u8]) -> u64) -> Result<Answer, EngineError> {
+        // A literal address never goes through the resolver, so it is checked here.
+        check_url(url, self.policy)?;
+        let budget = Budget::current();
+        budget.spend(0)?;
+        let mut response = self
+            .client
+            .get(url.as_str())
+            .send()
+            .await
+            .map_err(request_failed)?;
+        let status = response.status();
+        let final_url = Url::parse(response.url().as_str())
+            .map_err(|_| GuardError::Invalid(response.url().to_string()))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(request_failed)? {
+            budget.spend(chunk.len() as u64)?;
+            bytes.extend_from_slice(&chunk);
+            let limit = limit_of(&bytes);
+            if bytes.len() as u64 > limit {
+                return Err(BudgetError::Response(limit).into());
+            }
+        }
+        Ok(Answer {
+            status,
+            final_url,
+            bytes,
+        })
+    }
+}
+
+/// Why a request brought nothing back, with the cause the HTTP client keeps under its own message.
+fn request_failed(error: spider::reqwest::Error) -> EngineError {
+    if error.is_timeout() {
+        return EngineError::Timeout(REQUEST_TIMEOUT.as_secs());
+    }
+    let mut reason = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(deeper) = cause {
+        reason = format!("{reason}: {deeper}");
+        cause = deeper.source();
+    }
+    EngineError::Failed(reason)
 }
 
 /// No text at all, or one of the empty documents spider knows servers and anti-bot layers send.
@@ -566,6 +632,83 @@ mod tests {
             .await
             .expect_err("10.0.0.1 must be refused");
         assert!(matches!(error, EngineError::Failed(_)), "got {error}");
+    }
+
+    #[tokio::test]
+    async fn a_response_past_the_limit_is_dropped_while_it_downloads() {
+        use crate::budget::{Budget, BudgetError, Limits};
+
+        let origin = test_server::spawn().await;
+        let home = address(&origin, "/");
+        let fetcher = loopback_fetcher();
+        let limits = Limits {
+            response: 40,
+            total: 1000,
+        };
+        let too_large = Budget::new(limits)
+            .scope(fetcher.fetch(&home))
+            .await
+            .expect_err("the page is longer than 40 bytes");
+        assert!(
+            matches!(too_large, EngineError::TooLarge(BudgetError::Response(40))),
+            "got {too_large}"
+        );
+        let file = fetcher
+            .fetch_file(&home, 10)
+            .await
+            .expect_err("the file is longer than 10 bytes");
+        assert!(
+            matches!(file, EngineError::TooLarge(BudgetError::Response(10))),
+            "got {file}"
+        );
+        assert_eq!(
+            fetcher
+                .fetch_file(&home, 10_000)
+                .await
+                .expect("the file is under the limit"),
+            test_server::PAGE.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn every_read_of_a_call_counts_against_its_budget() {
+        use crate::budget::{Budget, BudgetError, Limits};
+
+        let origin = test_server::spawn().await;
+        let home = address(&origin, "/");
+        let fetcher = loopback_fetcher();
+        let limits = Limits {
+            response: 10_000,
+            total: test_server::PAGE.len() as u64 + 10,
+        };
+        let (first, second, third) = Budget::new(limits)
+            .scope(async {
+                (
+                    fetcher.fetch(&home).await,
+                    fetcher.fetch(&home).await,
+                    fetcher.fetch(&home).await,
+                )
+            })
+            .await;
+        assert!(first.is_ok(), "the first read fits the budget");
+        for refused in [second, third] {
+            let error = refused.expect_err("the budget is spent");
+            assert!(
+                matches!(error, EngineError::TooLarge(BudgetError::Total(_))),
+                "got {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_comes_with_the_address_its_redirects_ended_at() {
+        let origin = test_server::spawn().await;
+        let (bytes, served_from) = loopback_fetcher()
+            .fetch_raw(&address(&origin, "/redirect"))
+            .await
+            .expect("the redirect is followed");
+        assert_eq!(served_from.path(), "/final");
+        assert_eq!(bytes, test_server::PAGE.as_bytes());
     }
 
     #[tokio::test]

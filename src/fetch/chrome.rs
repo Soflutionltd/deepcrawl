@@ -2,7 +2,11 @@
 //! refuse everything that is not a real browser.
 //!
 //! One Chrome is started on first use and kept for the life of the server. It runs in
-//! its own throwaway profile, so it shares nothing with the user's browser.
+//! its own throwaway profile, so it shares nothing with the user's browser, and each
+//! page is read in a browser context of its own, so pages share nothing with each other.
+//!
+//! Everything Chrome sends goes through the local gate (see [`super::gate`]), which is
+//! where the address policy and the download budget of a tool call are enforced.
 //!
 //! It is also the only engine that can show a page: screenshots are taken here.
 //! And the only one that can act on a page before reading it: click, type, scroll, wait.
@@ -10,13 +14,14 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chromiumoxide::auth::Credentials;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::browser::{
-    SetDownloadBehaviorBehavior, SetDownloadBehaviorParams,
+    BrowserContextId, SetDownloadBehaviorBehavior, SetDownloadBehaviorParams,
 };
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 use chromiumoxide::cdp::browser_protocol::fetch::{
@@ -28,6 +33,9 @@ use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, DialogType, EventJavascriptDialogOpening,
     HandleJavaScriptDialogParams, Viewport,
 };
+use chromiumoxide::cdp::browser_protocol::target::{
+    CreateBrowserContextParams, CreateTargetParams,
+};
 use chromiumoxide::element::Element;
 use chromiumoxide::page::Page;
 use futures::StreamExt;
@@ -35,9 +43,10 @@ use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use url::Url;
 
+use super::gate::{Gate, LEASE_PASSWORD, Lease};
 use super::{Engine, EngineError, FetchedPage};
+use crate::budget::{Budget, BudgetError};
 use crate::guard::{AddressPolicy, GuardError, check_host, check_url};
-use crate::proxy::Proxy;
 
 /// Environment variable naming the Chrome executable, when the installed one is not wanted.
 pub const CHROME_PATH_VARIABLE: &str = "DEEPCRAWL_CHROME";
@@ -173,8 +182,8 @@ struct Session {
 
 pub struct ChromeFetcher {
     policy: AddressPolicy,
-    /// The proxy Chrome is started with, when the user named one.
-    proxy: Option<Proxy>,
+    /// The local proxy Chrome is started with: everything it sends goes through it.
+    gate: Arc<Gate>,
     /// Held for a whole page read: Chrome reads one page at a time, which also
     /// keeps this machine's address from hammering a site.
     session: Mutex<Option<Session>>,
@@ -186,10 +195,10 @@ pub struct ChromeFetcher {
 }
 
 impl ChromeFetcher {
-    pub fn new(policy: AddressPolicy, proxy: Option<Proxy>) -> Self {
+    pub fn new(policy: AddressPolicy, gate: Arc<Gate>) -> Self {
         Self {
             policy,
-            proxy,
+            gate,
             session: Mutex::new(None),
             stopping: Notify::new(),
             stopped: AtomicBool::new(false),
@@ -198,9 +207,8 @@ impl ChromeFetcher {
 
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, EngineError> {
         let policy = self.policy;
-        let proxy = self.proxy.as_ref();
         self.with_page(PAGE_TIMEOUT, async |page| {
-            read_page(page, url, policy, proxy).await
+            read_page(page, url, policy).await
         })
         .await
     }
@@ -214,12 +222,11 @@ impl ChromeFetcher {
         shot: Option<Shot>,
     ) -> Result<Visit, EngineError> {
         let policy = self.policy;
-        let proxy = self.proxy.as_ref();
         // How far the visit got, for the case where it has to be cut short.
         let reached = AtomicUsize::new(0);
         let visited = self
             .with_page(VISIT_TIMEOUT, async |page| {
-                visit_page(page, url, policy, proxy, actions, shot, &reached).await
+                visit_page(page, url, policy, actions, shot, &reached).await
             })
             .await;
         match visited {
@@ -242,9 +249,8 @@ impl ChromeFetcher {
     /// Displays the page and returns what it looks like.
     pub async fn screenshot(&self, url: &Url, shot: Shot) -> Result<Screenshot, EngineError> {
         let policy = self.policy;
-        let proxy = self.proxy.as_ref();
         self.with_page(PAGE_TIMEOUT, async |page| {
-            capture_page(page, url, policy, proxy, shot).await
+            capture_page(page, url, policy, shot).await
         })
         .await
     }
@@ -264,15 +270,23 @@ impl ChromeFetcher {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(stopping());
         }
+        // What the page downloads is counted against the tool call that asked for it.
+        let budget = Budget::current();
+        let lease = self.gate.lease(budget.clone()).await?;
         let session = match slot.take() {
             Some(session) => session,
-            None => Session::launch(self.proxy.as_ref()).await?,
+            None => Session::launch(lease.server()).await?,
         };
         let outcome = tokio::select! {
-            read = tokio::time::timeout(limit, in_gated_tab(&session.browser, self.policy, job)) => {
+            read = tokio::time::timeout(limit, in_gated_tab(&session.browser, self.policy, &lease, job)) => {
                 read.unwrap_or(Err(EngineError::Timeout(limit.as_secs())))
             }
             () = &mut stop => Err(stopping()),
+        };
+        // A page cut short by the budget is not the page: what Chrome made of it is not returned.
+        let outcome = match budget.spend(0) {
+            Ok(()) => outcome,
+            Err(spent) => Err(spent.into()),
         };
         // A Chrome that failed or hung is not trusted with the next page.
         match &outcome {
@@ -295,7 +309,7 @@ impl ChromeFetcher {
 }
 
 impl Session {
-    async fn launch(proxy: Option<&Proxy>) -> Result<Self, EngineError> {
+    async fn launch(gate: &str) -> Result<Self, EngineError> {
         let profile = std::env::temp_dir().join(format!("deepcrawl-chrome-{}", std::process::id()));
         let mut config = BrowserConfig::builder()
             .new_headless_mode()
@@ -306,10 +320,13 @@ impl Session {
             .launch_timeout(LAUNCH_TIMEOUT);
         // A page gets one tab: what it opens beside it would load outside the request gate.
         config = config.arg("block-new-web-contents");
-        // Without its credentials: Chrome asks for them page by page, see `open`.
-        if let Some(proxy) = proxy {
-            config = config.arg(("proxy-server", proxy.server().as_str()));
-        }
+        // Everything goes through the gate, this machine's own addresses included: Chrome
+        // would otherwise reach them directly. The token is asked for page by page.
+        config = config
+            .arg(("proxy-server", gate))
+            .arg(("proxy-bypass-list", "<-loopback>"))
+            // WebRTC sends UDP, which no proxy sees: it is left with the proxied routes only.
+            .arg(("force-webrtc-ip-handling-policy", "disable_non_proxied_udp"));
         if let Some(executable) = std::env::var_os(CHROME_PATH_VARIABLE) {
             config = config.chrome_executable(PathBuf::from(executable));
         }
@@ -360,34 +377,86 @@ impl Session {
     }
 }
 
-/// Opens a tab whose every request passes the address policy, runs the job in it, closes it.
+/// Opens a tab whose every request passes the address policy, in a browser context of
+/// its own (no cookie, no storage, no cache from another page), runs the job in it,
+/// then closes the tab and throws the context away.
 async fn in_gated_tab<T>(
     browser: &Browser,
     policy: AddressPolicy,
+    lease: &Lease,
     job: impl AsyncFnOnce(&Page) -> Result<T, EngineError>,
 ) -> Result<T, EngineError> {
-    let page = browser.new_page("about:blank").await.map_err(failed)?;
+    let context = browser
+        .create_browser_context(CreateBrowserContextParams::default())
+        .await
+        .map_err(failed)?;
+    let outcome = in_context(browser, &context, policy, lease, job).await;
+    // The context is gone with the browser at the latest; a failed disposal changes nothing for the caller.
+    let _disposed = browser.dispose_browser_context(context).await;
+    outcome
+}
+
+async fn in_context<T>(
+    browser: &Browser,
+    context: &BrowserContextId,
+    policy: AddressPolicy,
+    lease: &Lease,
+    job: impl AsyncFnOnce(&Page) -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    // A click must never write a file on this machine, in this context as in the first one.
+    browser
+        .execute(
+            SetDownloadBehaviorParams::builder()
+                .behavior(SetDownloadBehaviorBehavior::Deny)
+                .browser_context_id(context.clone())
+                .build()
+                .map_err(EngineError::Failed)?,
+        )
+        .await
+        .map_err(failed)?;
+    let tab = CreateTargetParams::builder()
+        .url("about:blank")
+        .browser_context_id(context.clone())
+        .build()
+        .map_err(EngineError::Failed)?;
+    let page = browser.new_page(tab).await.map_err(failed)?;
+    // The gate only serves the page that presents the token of this read.
+    page.authenticate(Credentials {
+        username: lease.token().to_owned(),
+        password: LEASE_PASSWORD.to_owned(),
+    })
+    .await
+    .map_err(failed)?;
     let gate = spawn_request_gate(&page, policy).await?;
     let dialogs = spawn_dialog_dismisser(&page).await?;
     let outcome = job(&page).await;
     gate.abort();
     dialogs.abort();
-    // The tab is gone with the browser at the latest; a failed close changes nothing for the caller.
+    // The tab is gone with its context; a failed close changes nothing for the caller.
     let _closed = page.close().await;
     outcome
+}
+
+/// The HTML of the page as it stands, refused when it is more than a page may weigh.
+async fn html_of(page: &Page) -> Result<String, EngineError> {
+    let html = page.content().await.map_err(failed)?;
+    let limit = Budget::current().response_limit();
+    if html.len() as u64 > limit {
+        return Err(BudgetError::Response(limit).into());
+    }
+    if html.trim().is_empty() {
+        return Err(EngineError::Empty);
+    }
+    Ok(html)
 }
 
 async fn read_page(
     page: &Page,
     url: &Url,
     policy: AddressPolicy,
-    proxy: Option<&Proxy>,
 ) -> Result<FetchedPage, EngineError> {
-    let final_url = open(page, url, policy, proxy).await?;
-    let html = page.content().await.map_err(failed)?;
-    if html.trim().is_empty() {
-        return Err(EngineError::Empty);
-    }
+    let final_url = open(page, url, policy).await?;
+    let html = html_of(page).await?;
     Ok(FetchedPage {
         html,
         final_url,
@@ -399,12 +468,11 @@ async fn capture_page(
     page: &Page,
     url: &Url,
     policy: AddressPolicy,
-    proxy: Option<&Proxy>,
     shot: Shot,
 ) -> Result<Screenshot, EngineError> {
     // Before the page loads, so that it is laid out once, at the width asked for.
     resize(page, shot.width, shot.height).await?;
-    let final_url = open(page, url, policy, proxy).await?;
+    let final_url = open(page, url, policy).await?;
     shoot(page, shot, final_url).await
 }
 
@@ -412,7 +480,6 @@ async fn visit_page(
     page: &Page,
     url: &Url,
     policy: AddressPolicy,
-    proxy: Option<&Proxy>,
     actions: &[Action],
     shot: Option<Shot>,
     reached: &AtomicUsize,
@@ -420,7 +487,7 @@ async fn visit_page(
     if let Some(shot) = shot {
         resize(page, shot.width, shot.height).await?;
     }
-    open(page, url, policy, proxy).await?;
+    open(page, url, policy).await?;
 
     let mut focused: Option<Element> = None;
     for (index, action) in actions.iter().enumerate() {
@@ -434,10 +501,7 @@ async fn visit_page(
 
     // A click may have led anywhere: where the page is now is judged like a first address.
     let final_url = landed(page, policy).await?;
-    let html = page.content().await.map_err(failed)?;
-    if html.trim().is_empty() {
-        return Err(EngineError::Empty);
-    }
+    let html = html_of(page).await?;
     let screenshot = match shot {
         Some(shot) => Some(shoot(page, shot, final_url.clone()).await?),
         None => None,
@@ -613,20 +677,7 @@ async fn resize(page: &Page, width: u32, height: u32) -> Result<(), EngineError>
 }
 
 /// Loads the address in the tab, waits for the page to settle and returns where it ended up.
-async fn open(
-    page: &Page,
-    url: &Url,
-    policy: AddressPolicy,
-    proxy: Option<&Proxy>,
-) -> Result<Url, EngineError> {
-    if let Some((username, password)) = proxy.and_then(Proxy::credentials) {
-        page.authenticate(Credentials {
-            username: username.to_owned(),
-            password: password.to_owned(),
-        })
-        .await
-        .map_err(failed)?;
-    }
+async fn open(page: &Page, url: &Url, policy: AddressPolicy) -> Result<Url, EngineError> {
     // Headless Chrome announces itself in its user agent; sites that refuse it do not refuse Chrome.
     let agent = page
         .user_agent()
@@ -767,6 +818,7 @@ fn failed(error: chromiumoxide::error::CdpError) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::Proxy;
 
     #[tokio::test]
     async fn the_request_gate_lets_public_addresses_and_inline_data_through() {
@@ -793,7 +845,7 @@ mod tests {
         let proxy = Proxy::parse(&format!("http://buyer:s3cret@{proxy_address}"), policy)
             .await
             .expect("the tests may use a local proxy");
-        let chrome = ChromeFetcher::new(policy, Some(proxy));
+        let chrome = ChromeFetcher::new(policy, Arc::new(Gate::new(policy, Some(proxy))));
         // A name that resolves nowhere: only the proxy can have answered for it.
         let page_url = Url::parse("http://shop.invalid/keyboards").expect("test address parses");
         let read = chrome.fetch(&page_url).await;
@@ -809,7 +861,8 @@ mod tests {
 
     async fn visit(actions: &[Action]) -> Result<Visit, EngineError> {
         let origin = crate::fetch::http::test_server::spawn().await;
-        let chrome = ChromeFetcher::new(AddressPolicy::PublicAndLoopback, None);
+        let policy = AddressPolicy::PublicAndLoopback;
+        let chrome = ChromeFetcher::new(policy, Arc::new(Gate::new(policy, None)));
         let page_url = Url::parse(&format!("{origin}/interactive")).expect("test address parses");
         let visited = chrome.interact(&page_url, actions, None).await;
         chrome.shutdown().await;
