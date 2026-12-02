@@ -235,7 +235,7 @@ fn a_selector_that_is_not_css_is_refused_before_the_page_is_asked_for() {
     assert!(answer.is_error, "{}", answer.text);
     assert_eq!(
         answer.text,
-        "Erreur: the selector of \"price\" is not valid CSS: div >> span"
+        "Error: the selector of \"price\" is not valid CSS: div >> span"
     );
 }
 

@@ -122,7 +122,7 @@ fn answers_are_judged_on_the_page_and_its_warning() {
         Verdict::Incomplete,
         "found in the links only"
     );
-    assert_eq!(judge("Erreur: HTTP 403", true, "runtime"), Verdict::Error);
+    assert_eq!(judge("Error: HTTP 403", true, "runtime"), Verdict::Error);
     let doubtful = "**URL:** https://a.example/\n**Engine:** http\n**Warning:** only 30 characters were read.\n\nThe runtime";
     assert_eq!(judge(doubtful, false, "runtime"), Verdict::Doubtful);
 }
