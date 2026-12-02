@@ -10,7 +10,7 @@ use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 /// First argument that makes this executable read one PDF from its input instead of serving.
@@ -18,6 +18,10 @@ pub const READER_ARGUMENT: &str = "--pdf-text";
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// A larger file is refused before it is handed to the reader.
 pub const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
+/// The answer of the reader is not read past this: the text of the pages, as JSON.
+const MAX_ANSWER_BYTES: u64 = 64 * 1024 * 1024;
+/// How much of what the reader says went wrong is kept.
+const KEPT_STDERR: usize = 64 * 1024;
 /// How far into a file its `%PDF-` signature may sit: some servers put a few bytes before it.
 const SIGNATURE_WINDOW: usize = 1024;
 
@@ -33,6 +37,8 @@ pub enum PdfError {
     Timeout(u64),
     #[error("the PDF has no text: its pages are images, which need OCR")]
     NoText,
+    #[error("the text of the PDF is more than the {} MB read", MAX_ANSWER_BYTES / 1024 / 1024)]
+    TooMuchText,
 }
 
 /// What the reader writes out: the text of each page, in order.
@@ -128,13 +134,45 @@ impl PdfReader {
             .stdin
             .take()
             .ok_or_else(|| PdfError::Unavailable("the reader has no input".to_owned()))?;
-        // The reader takes the whole file before it writes anything, so nothing is waiting
-        // to be read while this writes. A reader that died early shows in its exit status.
-        let sent = input.write_all(bytes).await;
-        drop(input);
-        let output = reader.wait_with_output().await.map_err(unavailable)?;
-        if !output.status.success() {
-            let said = String::from_utf8_lossy(&output.stderr);
+        let missing = || PdfError::Unavailable("the reader has no output".to_owned());
+        let output = reader.stdout.take().ok_or_else(missing)?;
+        let mut errors = reader.stderr.take().ok_or_else(missing)?;
+        let mut answer = Vec::new();
+        let mut said = Vec::new();
+        // A reader that died early shows in its exit status, not in this write.
+        let sending = async {
+            let sent = input.write_all(bytes).await;
+            drop(input);
+            Ok(sent)
+        };
+        // Never past the limit: a small file can describe a text without end.
+        let reading = async {
+            output
+                .take(MAX_ANSWER_BYTES + 1)
+                .read_to_end(&mut answer)
+                .await
+                .map_err(unavailable)?;
+            if answer.len() as u64 > MAX_ANSWER_BYTES {
+                return Err(PdfError::TooMuchText);
+            }
+            Ok(())
+        };
+        // Read to its end so that the reader never waits on a full pipe; only the start is kept.
+        let listening = async {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match errors.read(&mut chunk).await.map_err(unavailable)? {
+                    0 => return Ok(()),
+                    read if said.len() < KEPT_STDERR => said.extend_from_slice(&chunk[..read]),
+                    _ => {}
+                }
+            }
+        };
+        // The first refusal ends the three: the reader, dropped with this call, is then killed.
+        let (sent, (), ()) = tokio::try_join!(sending, reading, listening)?;
+        let status = reader.wait().await.map_err(unavailable)?;
+        if !status.success() {
+            let said = String::from_utf8_lossy(&said);
             let reason = said.lines().map(str::trim).find(|line| !line.is_empty());
             return Err(PdfError::Unreadable(match (reason, sent) {
                 (Some(reason), _) => reason.to_owned(),
@@ -142,7 +180,7 @@ impl PdfReader {
                 (None, Ok(())) => "the reader stopped without a reason".to_owned(),
             }));
         }
-        let answer: Pages = serde_json::from_slice(&output.stdout)
+        let answer: Pages = serde_json::from_slice(&answer)
             .map_err(|error| PdfError::Unreadable(error.to_string()))?;
         Ok(answer.pages)
     }
@@ -244,6 +282,24 @@ pub(crate) mod tests {
         );
         assert_eq!(to_markdown(&["\n \n".to_owned()]), "");
         assert_eq!(to_markdown(&[]), "");
+    }
+
+    /// A reader that never stops writing is cut off at the limit, well before the time limit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_without_end_is_refused_at_the_limit() {
+        // `yes` repeats its argument for ever and never reads what it is sent.
+        let reader = PdfReader {
+            executable: PathBuf::from("/usr/bin/yes"),
+        };
+        let started = std::time::Instant::now();
+        let refusal = reader.read(&sample_pdf("Hello")).await;
+        assert_eq!(refusal, Err(PdfError::TooMuchText));
+        assert!(
+            started.elapsed() < READ_TIMEOUT / 2,
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
