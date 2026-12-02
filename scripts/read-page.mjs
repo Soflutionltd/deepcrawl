@@ -16,7 +16,7 @@ if (!executable || pages.length === 0) {
 }
 const wanted = pages.map((page) => {
   const cut = page.lastIndexOf('=');
-  if (cut < 1 || cut === page.length - 1) {
+  if (cut < 1 || cut === page.length - 1 || !URL.canParse(page.slice(0, cut))) {
     process.stderr.write(`"${page}" is not <address>=<words expected>\n`);
     process.exit(2);
   }
@@ -26,24 +26,42 @@ const wanted = pages.map((page) => {
 const server = spawn(executable, [], { stdio: ['pipe', 'pipe', 'inherit'] });
 const answers = createInterface({ input: server.stdout });
 const waiting = new Map();
-answers.on('line', (line) => {
-  const message = JSON.parse(line);
-  waiting.get(message.id)?.(message);
-});
 let asked = 0;
-const ask = (method, params) =>
-  new Promise((resolve) => {
-    asked += 1;
-    waiting.set(asked, resolve);
-    server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: asked, method, params })}\n`);
-  });
+let closing = false;
 const fail = (reason) => {
   process.stderr.write(`reading failed: ${reason}\n`);
   server.kill();
   process.exit(1);
 };
-const patience = setTimeout(() => fail(`no answer within ${PATIENCE_MS / 1000} s`), PATIENCE_MS);
+answers.on('line', (line) => {
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    return fail(`the server wrote a line that is not JSON: ${line.slice(0, 200)}`);
+  }
+  // Only an answer settles a question: a request of the server carries a method.
+  if (message.method === undefined) waiting.get(message.id)?.(message);
+});
 server.on('error', (error) => fail(`the executable could not be started: ${error.message}`));
+server.stdin.on('error', (error) => fail(`the server no longer listens: ${error.message}`));
+const ended = new Promise((resolve) => server.on('exit', (code, signal) => resolve(code ?? signal)));
+ended.then((code) => {
+  if (!closing) fail(`the server ended with ${code} before its input was closed`);
+});
+// Each question has its own patience, so a slow page is named instead of the whole run.
+const ask = (method, params, about = method) =>
+  new Promise((resolve) => {
+    asked += 1;
+    const id = asked;
+    const patience = setTimeout(() => fail(`no answer within ${PATIENCE_MS / 1000} s for ${about}`), PATIENCE_MS);
+    waiting.set(id, (message) => {
+      clearTimeout(patience);
+      waiting.delete(id);
+      resolve(message);
+    });
+    server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
 
 await ask('initialize', {
   protocolVersion: '2025-06-18',
@@ -57,7 +75,7 @@ const read = async ({ address, words }, jsRender) => {
   let refusal = '';
   for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
     const started = Date.now();
-    const answer = await ask('tools/call', { name: 'deepcrawl_scrape', arguments: { url: address, jsRender } });
+    const answer = await ask('tools/call', { name: 'deepcrawl_scrape', arguments: { url: address, jsRender } }, address);
     const text = (answer.result?.content ?? []).map((part) => part.text ?? '').join('\n');
     if (answer.error) refusal = answer.error.message;
     else if (answer.result?.isError) refusal = text.slice(0, 300);
@@ -76,8 +94,7 @@ for (const page of wanted) {
   process.stdout.write(`${await read(page, true)}\n`);
 }
 
-clearTimeout(patience);
-const ended = new Promise((resolve) => server.on('exit', (code) => resolve(code)));
+closing = true;
 server.stdin.end();
 const code = await ended;
-if (code !== 0) fail(`the server ended with code ${code} when its input was closed`);
+if (code !== 0) fail(`the server ended with ${code} when its input was closed`);
