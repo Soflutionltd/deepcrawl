@@ -26,6 +26,10 @@ pub const CLONE_BUDGET: Duration = Duration::from_secs(150);
 const MAX_ASSETS: usize = 1500;
 const MAX_ASSET_BYTES: usize = 30 * 1024 * 1024;
 const MAX_SEGMENT_LENGTH: usize = 100;
+/// Left in a folder a clone was written to: a later clone may write there again.
+const MARKER: &str = ".deepcrawl-clone";
+const MARKER_TEXT: &str =
+    "Written by deepcrawl_clone: a later clone may replace the files of this folder.\n";
 /// Links are only read to decide where to go next; the page itself is kept as HTML.
 const PAGE_OPTIONS: ExtractOptions = ExtractOptions {
     main_content_only: false,
@@ -75,6 +79,8 @@ pub enum CloneError {
     Read(#[from] ReadError),
     #[error("{path} could not be written: {reason}")]
     Write { path: String, reason: String },
+    #[error("{path} cannot receive a clone, nothing was fetched: {reason}")]
+    Folder { path: String, reason: String },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,8 +142,17 @@ pub async fn clone_site(site: &Site, request: CloneRequest<'_>) -> Result<CloneR
     let policy = ladder.policy();
     let start = parse_url(request.url, policy).map_err(ReadError::from)?;
     check_host(&start, policy).await.map_err(ReadError::from)?;
+    // Before the first request: a folder that is refused costs the site nothing.
+    let folder = prepare_folder(request.output)
+        .await
+        .map_err(|reason| CloneError::Folder {
+            path: request.output.display().to_string(),
+            reason,
+        })?;
     let deadline = Instant::now() + CLONE_BUDGET;
-    let robots = site.robots(&start).await;
+    // The site cloned: the address asked for, until the first page says where it leads.
+    let mut home = start.clone();
+    let mut robots = site.robots(&home).await;
 
     // Pages first: which ones exist decides which links can be made local.
     let mut queue = VecDeque::from([(without_fragment(start.clone()), 0)]);
@@ -172,7 +187,14 @@ pub async fn clone_site(site: &Site, request: CloneRequest<'_>) -> Result<CloneR
                 }
             };
             let address = without_fragment(reading.page_url.clone());
-            if !first_batch && page_of_site(address.as_str(), &start).is_none() {
+            // The page asked for is kept wherever it lands, and the clone goes on from
+            // there; a link that leaves that site is not kept.
+            if first_batch {
+                if address.origin() != home.origin() {
+                    robots = site.robots(&address).await;
+                }
+                home = address.clone();
+            } else if page_of_site(address.as_str(), &home).is_none() {
                 failures.push(format!("{asked}: redirects to another site ({address})"));
                 continue;
             }
@@ -189,7 +211,7 @@ pub async fn clone_site(site: &Site, request: CloneRequest<'_>) -> Result<CloneR
             known.insert(address.to_string());
             if *depth < request.depth {
                 for link in &reading.extracted.links {
-                    let Some(target) = page_of_site(link, &start).filter(is_a_page) else {
+                    let Some(target) = page_of_site(link, &home).filter(is_a_page) else {
                         continue;
                     };
                     if !known.insert(target.to_string()) {
@@ -222,7 +244,7 @@ pub async fn clone_site(site: &Site, request: CloneRequest<'_>) -> Result<CloneR
     }
     let mut store = Store {
         site,
-        output: request.output,
+        output: &folder,
         files: HashMap::new(),
         written: Vec::new(),
         failures,
@@ -383,13 +405,10 @@ impl Store<'_> {
 
     /// Writes one file of the clone, and says why when it cannot.
     ///
-    /// The path is walked folder by folder below the output folder and nothing is
-    /// written through a symbolic link: a link already there, whoever put it, would
-    /// otherwise send the file anywhere on the disk.
+    /// The path is walked folder by folder below the output folder, which
+    /// [`prepare_folder`] checked, and nothing is written through a symbolic link: a link
+    /// already there, whoever put it, would otherwise send the file anywhere on the disk.
     async fn write(&mut self, file: &Path, bytes: &[u8]) -> Result<(), String> {
-        tokio::fs::create_dir_all(self.output)
-            .await
-            .map_err(|error| format!("{}: {error}", self.output.display()))?;
         let mut current = self.output.to_path_buf();
         let parts: Vec<Component<'_>> = file.components().collect();
         for (index, part) in parts.iter().enumerate() {
@@ -427,6 +446,95 @@ impl Store<'_> {
         self.written.push(slashed(file));
         Ok(())
     }
+}
+
+/// Checks that a clone may be written to the folder, creates it when it is missing and
+/// leaves the marker in it. Returns the folder with the symbolic links of its parents
+/// followed: the place the files are written to.
+///
+/// Accepted: a folder that does not exist yet, an empty one, or one that holds the
+/// marker of an earlier clone. Any other holds files of the user that a clone would
+/// replace. The folder itself is never a symbolic link.
+async fn prepare_folder(output: &Path) -> Result<PathBuf, String> {
+    let plain = output
+        .components()
+        .all(|part| !matches!(part, Component::ParentDir));
+    if !output.is_absolute() || !plain {
+        return Err("give an absolute path without \"..\"".to_owned());
+    }
+    // The part of the path that exists, and the folders to create below it.
+    let mut missing = Vec::new();
+    let mut existing = output;
+    loop {
+        match tokio::fs::symlink_metadata(existing).await {
+            Ok(found) if existing == output && found.is_symlink() => {
+                return Err(
+                    "it is a symbolic link, the files would go somewhere else: give the folder itself"
+                        .to_owned(),
+                );
+            }
+            Ok(found) if existing == output && !found.is_dir() => {
+                return Err("it is a file, not a folder".to_owned());
+            }
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    return Err(format!("{}: {error}", existing.display()));
+                };
+                missing.push(name);
+                existing = parent;
+            }
+            Err(error) => return Err(format!("{}: {error}", existing.display())),
+        }
+    }
+    // Links in the part that exists are the user's own layout and are followed once,
+    // here. Nothing created below it can be one: a link that appears there meanwhile
+    // makes the folder land somewhere else than expected, and is refused.
+    let mut expected = tokio::fs::canonicalize(existing)
+        .await
+        .map_err(|error| format!("{}: {error}", existing.display()))?;
+    for name in missing.into_iter().rev() {
+        expected.push(name);
+        tokio::fs::create_dir(&expected)
+            .await
+            .map_err(|error| format!("{}: {error}", expected.display()))?;
+    }
+    let folder = tokio::fs::canonicalize(output)
+        .await
+        .map_err(|error| format!("{}: {error}", output.display()))?;
+    if folder != expected {
+        return Err(format!(
+            "a symbolic link on the way leads to {} instead of {}",
+            folder.display(),
+            expected.display()
+        ));
+    }
+
+    let marker = folder.join(MARKER);
+    match tokio::fs::symlink_metadata(&marker).await {
+        Ok(found) if found.is_file() => {}
+        Ok(_) => return Err(format!("its {MARKER} is not a plain file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let holds_something = tokio::fs::read_dir(&folder)
+                .await
+                .map_err(|error| format!("{}: {error}", folder.display()))?
+                .next_entry()
+                .await
+                .map_err(|error| format!("{}: {error}", folder.display()))?
+                .is_some();
+            if holds_something {
+                return Err(format!(
+                    "it already holds files and was not created by a clone (no {MARKER} file in it). \
+                     Give a folder that does not exist yet, an empty one, or the folder of an earlier clone"
+                ));
+            }
+            tokio::fs::write(&marker, MARKER_TEXT)
+                .await
+                .map_err(|error| format!("{}: {error}", marker.display()))?;
+        }
+        Err(error) => return Err(format!("{}: {error}", marker.display())),
+    }
+    Ok(folder)
 }
 
 /// Goes through every address a page refers to. `visit` is given each one with its kind
@@ -1047,6 +1155,8 @@ body { background: url( 'img/bg.png' ) } .i { mask: url(data:image/svg+xml;base6
         let outside = scratch("link-outside");
         std::fs::create_dir_all(&output).expect("the scratch directory is created");
         std::fs::create_dir_all(&outside).expect("the scratch directory is created");
+        // As an earlier clone left it: without the marker the folder is refused whole.
+        std::fs::write(output.join(MARKER), MARKER_TEXT).expect("the marker is written");
         std::os::unix::fs::symlink(&outside, output.join(&host)).expect("the link is created");
         let request = CloneRequest {
             url: &start,
@@ -1093,6 +1203,191 @@ body { background: url( 'img/bg.png' ) } .i { mask: url(data:image/svg+xml;base6
         );
         std::fs::remove_dir_all(output).expect("the scratch directory is removed");
         std::fs::remove_dir_all(outside).expect("the scratch directory is removed");
+    }
+
+    fn names_in(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .expect("the folder is listed")
+            .map(|entry| {
+                entry
+                    .expect("the entry is read")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_new_or_empty_folder_is_marked_and_an_earlier_clone_is_taken_again() {
+        let root = scratch("folders");
+        let absent = root.join("not").join("there").join("yet");
+        let folder = prepare_folder(&absent)
+            .await
+            .expect("a folder that does not exist is created");
+        assert_eq!(
+            folder,
+            std::fs::canonicalize(&absent).expect("the folder exists")
+        );
+        assert_eq!(names_in(&absent), [MARKER]);
+
+        let empty = root.join("empty");
+        std::fs::create_dir(&empty).expect("the folder is created");
+        prepare_folder(&empty)
+            .await
+            .expect("an empty folder is taken");
+        assert_eq!(names_in(&empty), [MARKER]);
+
+        // What an earlier clone left, and whatever was added since, does not get in the way.
+        std::fs::write(empty.join("index.html"), "<p>earlier</p>").expect("the file is written");
+        prepare_folder(&empty)
+            .await
+            .expect("the folder of an earlier clone is taken again");
+        assert_eq!(names_in(&empty), [MARKER, "index.html"]);
+        std::fs::remove_dir_all(root).expect("the scratch directory is removed");
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_no_clone_made_is_refused() {
+        let root = scratch("refused-folders");
+        let documents = root.join("documents");
+        std::fs::create_dir_all(&documents).expect("the folder is created");
+        std::fs::write(documents.join("thesis.txt"), "years of work").expect("the file is written");
+
+        let refusal = prepare_folder(&documents)
+            .await
+            .expect_err("a folder with files of the user is refused");
+        assert!(refusal.contains("already holds files"), "{refusal}");
+        assert!(refusal.contains(MARKER), "{refusal}");
+        assert_eq!(names_in(&documents), ["thesis.txt"], "nothing was added");
+
+        let a_file = documents.join("thesis.txt");
+        let refusal = prepare_folder(&a_file)
+            .await
+            .expect_err("a file is not a folder");
+        assert_eq!(refusal, "it is a file, not a folder");
+
+        // A marker that is a folder is not the file a clone leaves.
+        let odd = root.join("odd");
+        std::fs::create_dir_all(odd.join(MARKER)).expect("the folder is created");
+        assert!(prepare_folder(&odd).await.is_err());
+
+        for unclear in ["copies/site", "../site"] {
+            assert!(
+                prepare_folder(Path::new(unclear)).await.is_err(),
+                "{unclear}"
+            );
+        }
+        assert!(
+            prepare_folder(&root.join("a").join("..").join("b"))
+                .await
+                .is_err()
+        );
+        assert_eq!(names_in(&root), ["documents", "odd"], "nothing was created");
+        std::fs::remove_dir_all(root).expect("the scratch directory is removed");
+    }
+
+    #[tokio::test]
+    async fn a_refused_folder_stops_the_clone_before_anything_is_written() {
+        let origin = test_server::spawn().await;
+        let output = scratch("not-a-clone");
+        std::fs::create_dir_all(&output).expect("the scratch directory is created");
+        std::fs::write(output.join("notes.txt"), "mine").expect("the file is written");
+        let start = format!("{origin}/clone/");
+        let error = clone_site(
+            &loopback_site(),
+            CloneRequest {
+                url: &start,
+                output: &output,
+                depth: 0,
+                max_pages: 20,
+                start: Start::Request,
+            },
+        )
+        .await
+        .expect_err("the folder is refused");
+        assert!(matches!(error, CloneError::Folder { .. }), "{error}");
+        assert!(
+            error.to_string().contains("cannot receive a clone"),
+            "{error}"
+        );
+        assert_eq!(names_in(&output), ["notes.txt"]);
+        std::fs::remove_dir_all(output).expect("the scratch directory is removed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_folder_is_never_a_symbolic_link() {
+        let root = scratch("linked-folder");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).expect("the folder is created");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("the link is created");
+
+        let refusal = prepare_folder(&link)
+            .await
+            .expect_err("a link is not written to");
+        assert!(refusal.contains("symbolic link"), "{refusal}");
+        assert!(names_in(&real).is_empty(), "nothing reached the target");
+
+        // A link that leads nowhere is not a folder to create either.
+        let dangling = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("nowhere"), &dangling).expect("the link is created");
+        assert!(prepare_folder(&dangling).await.is_err());
+        assert!(prepare_folder(&dangling.join("copy")).await.is_err());
+        assert!(!root.join("nowhere").exists());
+
+        // A link among the parents is the user's layout: the files go where it leads,
+        // and that place is the one returned.
+        let folder = prepare_folder(&link.join("sites").join("copy"))
+            .await
+            .expect("the folder is created behind the link");
+        let behind = std::fs::canonicalize(&real)
+            .expect("the folder exists")
+            .join("sites")
+            .join("copy");
+        assert_eq!(folder, behind);
+        assert_eq!(names_in(&behind), [MARKER]);
+        std::fs::remove_dir_all(root).expect("the scratch directory is removed");
+    }
+
+    #[tokio::test]
+    async fn a_clone_goes_on_from_where_its_first_page_was_redirected() {
+        let asked = crate::site::tests::spawn_moved_site().await;
+        let moved = asked.replace("127.0.0.1", "localhost");
+        let output = scratch("moved-site");
+        let report = clone_site(
+            &loopback_site(),
+            CloneRequest {
+                url: &asked,
+                output: &output,
+                depth: 1,
+                max_pages: 20,
+                start: Start::Request,
+            },
+        )
+        .await
+        .expect("the site is cloned");
+
+        let host = moved.trim_start_matches("http://").replace(':', "_");
+        assert_eq!(
+            report.entry,
+            output.join(&host).join("home").join("index.html")
+        );
+        assert_eq!(report.pages, 2, "the page it landed on and /next");
+        // The host first asked is no longer the site: a redirect back to it is refused.
+        assert_eq!(
+            report.failures,
+            [format!(
+                "{moved}/out: redirects to another site ({asked}/old)"
+            )]
+        );
+        let home = std::fs::read_to_string(&report.entry).expect("the page is on disk");
+        assert!(home.contains(r#"href="../next/index.html""#), "{home}");
+        assert!(home.contains(&format!(r#"href="{asked}/old""#)), "{home}");
+        std::fs::remove_dir_all(output).expect("the scratch directory is removed");
     }
 
     #[tokio::test]

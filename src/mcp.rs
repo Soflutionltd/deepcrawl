@@ -75,7 +75,7 @@ const MAX_IMAGE_CHARS: usize = 5_000_000;
 
 const INSTRUCTIONS: &str = "deepcrawl reads public web pages without an API key and returns them as markdown. \
 It keeps no cookies from one call to the next and never logs in, so it cannot read pages behind a login; use a browser tool for those. \
-Every tool only reads the web, except deepcrawl_interact, which can click and type on a page. On this machine, deepcrawl_clone writes the files of a copy where it is told to; \
+Every tool only reads the web, except deepcrawl_interact, which can click and type on a page. On this machine, deepcrawl_clone writes the files of a copy into a folder that is new, empty or left by an earlier clone; \
 the others write nothing but their own cache: pages a crawl read in the last day, and the reference of a page read with trackChanges.\n\
 Usual order: deepcrawl_scrape for one page; deepcrawl_batch for several pages whose addresses you already have; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
 deepcrawl_batch reads up to 20 pages in one call, four at a time, on any sites, and returns them in the order asked. The 60000 characters of one result are shared between the pages, short pages whole first: \
@@ -112,11 +112,14 @@ deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from i
 deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
 Both take includePaths and excludePaths, regular expressions looked for in the path of a page with its query (\"^/docs/\", \"/tag/\", \"page=\\d+\"), and the crawl takes maxDepth, the number of links followed from the first page: \
 narrow a crawl to the part of the site you need instead of raising maxPages. The page asked for is always read; the result says how many links were left out. \
+For a map, a crawl and a clone, the site is the host the address asked for leads to after its redirects, with or without www, on the same port: links, redirects and sitemaps that leave it are not followed. \
 It leaves alone the pages robots.txt disallows, and stops starting new pages after 90 seconds: the result then says how many are left, \
 and the same call again goes on from there, because pages read in the last hour come from a cache on disk (cacheMinutes: 0 reads everything again).\n\
 deepcrawl_clone is the only tool that writes: it copies a page, and with depth the pages it links to on the same site, into a folder with their CSS, scripts, images and fonts, \
-addresses rewritten to the local files. Before calling it, ask the user where to write (default ~/deepcrawl-clones/<domain>; pages and stylesheets of the same name there are replaced, other files already there are kept and never written through a symbolic link) \
-and whether they may copy that site. It stops after 150 seconds; the same call again downloads only what is missing.\n\
+addresses rewritten to the local files. Before calling it, ask the user where to write (default ~/deepcrawl-clones/<domain>). The folder must not exist yet, be empty, or be the folder of an earlier clone, which holds a .deepcrawl-clone file: \
+any other folder, and a folder that is a symbolic link, is refused before anything is fetched, so never point it at a folder the user keeps files in. \
+In the folder of an earlier clone, pages and stylesheets of the same name are replaced, other files are kept, and nothing is written through a symbolic link. \
+Ask too whether they may copy that site. It stops after 150 seconds; the same call again downloads only what is missing.\n\
 Engines, tried in this order, each only when the one before failed or returned an empty, very short or anti-bot page: \
 http (one request, no JavaScript), moli (headless engine that runs JavaScript), chrome (the Chrome installed on this machine, headless, one page at a time). \
 jsRender: true skips http; use it when a page came back without the part you need, not by default.\n\
@@ -256,7 +259,7 @@ pub struct CloneToolRequest {
     #[schemars(description = "URL de la page à copier (http ou https, internet public)")]
     pub url: String,
     #[schemars(
-        description = "Dossier de sortie, chemin absolu ou commençant par ~/ (défaut: ~/deepcrawl-clones/<domaine>)"
+        description = "Dossier de sortie, chemin absolu ou commençant par ~/ (défaut: ~/deepcrawl-clones/<domaine>). Nouveau, vide, ou déjà créé par un clone: tout autre dossier est refusé"
     )]
     pub output_dir: Option<String>,
     #[schemars(
@@ -971,7 +974,7 @@ impl Deepcrawl {
 
     #[tool(
         name = "deepcrawl_clone",
-        description = "Copie une page web sur le disque avec ce qu'il lui faut pour s'afficher hors ligne: HTML, CSS, JavaScript, images, polices. Les adresses sont réécrites vers les fichiers locaux. Peut suivre les liens internes pour copier plusieurs pages. Écrit dans un dossier: les pages et feuilles de style de même nom y sont remplacées, les autres fichiers déjà présents sont gardés. Sans clé d'API.",
+        description = "Copie une page web sur le disque avec ce qu'il lui faut pour s'afficher hors ligne: HTML, CSS, JavaScript, images, polices. Les adresses sont réécrites vers les fichiers locaux. Peut suivre les liens internes pour copier plusieurs pages. Écrit dans un dossier qui doit être nouveau, vide, ou déjà créé par un clone (il contient un fichier .deepcrawl-clone) : tout autre dossier est refusé avant toute requête. Dans le dossier d'un clone précédent, les pages et feuilles de style de même nom sont remplacées, les autres fichiers sont gardés. Sans clé d'API.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

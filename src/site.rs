@@ -235,8 +235,21 @@ impl Site {
         check_host(&start, policy).await?;
         let deadline = Instant::now() + MAP_BUDGET;
         let mut notes = Vec::new();
+        // Read first: the site that is mapped is the one the address leads to.
+        let first_page = match self
+            .ladder
+            .read(start.as_str(), PAGE_OPTIONS, Start::Request)
+            .await
+        {
+            Err(ReadError::Guard(refusal)) => return Err(refusal.into()),
+            outcome => outcome,
+        };
+        let home = match &first_page {
+            Ok(reading) => without_fragment(reading.page_url.clone()),
+            Err(_) => start,
+        };
         let mut collected = Collected {
-            site: &start,
+            site: &home,
             scope,
             limit: max_urls,
             urls: Vec::new(),
@@ -244,16 +257,12 @@ impl Site {
             out_of_scope: HashSet::new(),
         };
 
-        let robots = self.robots(&start).await;
-        let declared: Vec<Url> = robots
-            .sitemaps()
-            .iter()
-            .filter_map(|address| Url::parse(address).ok())
-            .collect();
+        let robots = self.robots(&home).await;
+        let (declared, mut sitemaps_elsewhere) = sitemaps_of_site(robots.sitemaps(), &home);
         let mut usual: VecDeque<Url> = if declared.is_empty() {
             USUAL_SITEMAPS
                 .iter()
-                .filter_map(|path| start.join(path).ok())
+                .filter_map(|path| home.join(path).ok())
                 .collect()
         } else {
             VecDeque::new()
@@ -298,10 +307,10 @@ impl Site {
                     }
                     // Read before the sitemaps still waiting: with a limited number of
                     // files, going down one index reaches pages, going across reaches none.
-                    for child in file.sitemaps.iter().rev() {
-                        if let Ok(child) = Url::parse(child) {
-                            listed.push_front(child);
-                        }
+                    let (children, elsewhere) = sitemaps_of_site(&file.sitemaps, &home);
+                    sitemaps_elsewhere += elsewhere;
+                    for child in children.into_iter().rev() {
+                        listed.push_front(child);
                     }
                 }
                 Err(_) if guessed => {}
@@ -309,13 +318,15 @@ impl Site {
             }
         }
 
+        if sitemaps_elsewhere > 0 {
+            notes.push(format!(
+                "{sitemaps_elsewhere} sitemap addresses are not on the site and were not read"
+            ));
+        }
+
         let mut from_links = 0;
         let mut to_follow = VecDeque::new();
-        match self
-            .ladder
-            .read(start.as_str(), PAGE_OPTIONS, Start::Request)
-            .await
-        {
+        match first_page {
             Ok(reading) => {
                 for link in &reading.extracted.links {
                     if let Some(page) = collected.add(link) {
@@ -324,7 +335,6 @@ impl Site {
                     }
                 }
             }
-            Err(ReadError::Guard(refusal)) => return Err(refusal.into()),
             Err(error) if collected.seen.is_empty() && collected.out_of_scope.is_empty() => {
                 return Err(error);
             }
@@ -359,7 +369,7 @@ impl Site {
         }
 
         Ok(SiteMap {
-            host: host_of(&start),
+            host: host_of(&home),
             found: collected.seen.len(),
             urls: collected.urls,
             from_sitemaps,
@@ -439,7 +449,9 @@ impl Site {
                     .to_owned(),
             ),
         }
-        let robots = self.robots(&start).await;
+        // The site crawled: the address asked for, until the first page says where it leads.
+        let mut home = start.clone();
+        let mut robots = self.robots(&home).await;
 
         // Each page with how many links away from the first one it was found.
         let mut queue = VecDeque::from([(without_fragment(start.clone()), 0usize)]);
@@ -488,22 +500,29 @@ impl Site {
                 if cache_trouble.is_none() {
                     cache_trouble = read.cache_trouble;
                 }
-                // The page asked for is kept wherever it lands; a link that leaves the site is not.
-                if !first_batch && page_of_site(read.reading.page_url.as_str(), &start).is_none() {
+                let arrival = without_fragment(read.reading.page_url.clone());
+                // The page asked for is kept wherever it lands, and the crawl goes on from
+                // there; a link that leaves that site is not kept.
+                if first_batch {
+                    if arrival.origin() != home.origin() {
+                        robots = self.robots(&arrival).await;
+                    }
+                    home = arrival.clone();
+                } else if page_of_site(arrival.as_str(), &home).is_none() {
                     failures.push(format!(
                         "{page}: redirects to another site ({})",
                         read.reading.page_url
                     ));
                     continue;
                 }
-                let arrived_at = without_fragment(read.reading.page_url.clone()).to_string();
+                let arrived_at = arrival.to_string();
                 known.insert(arrived_at.clone());
                 if !landed.insert(arrived_at) {
                     // A redirect led to a page already read under another address.
                     continue;
                 }
                 for link in &read.reading.extracted.links {
-                    let Some(target) = page_of_site(link, &start).filter(is_a_page) else {
+                    let Some(target) = page_of_site(link, &home).filter(is_a_page) else {
                         continue;
                     };
                     if !known.insert(target.to_string()) {
@@ -526,7 +545,7 @@ impl Site {
 
         notes.extend(cache_trouble);
         Ok(Crawl {
-            host: host_of(&start),
+            host: host_of(&home),
             pages,
             failures,
             left_by_robots,
@@ -644,12 +663,26 @@ pub fn without_fragment(mut url: Url) -> Url {
     url
 }
 
-/// The address as a page of `site`: http or https, same site, no fragment. `None` for anything else.
+/// The address as a page of `site`: http or https, same site, same port, no fragment.
+/// `None` for anything else.
 pub fn page_of_site(address: &str, site: &Url) -> Option<Url> {
     let page = Url::parse(address.trim()).ok()?;
-    let belongs =
-        matches!(page.scheme(), "http" | "https") && site_name(&page)? == site_name(site)?;
+    // A port written in one address must be written in the other. Neither has one when
+    // both use the port of their scheme: http and https of one host stay one site.
+    let belongs = matches!(page.scheme(), "http" | "https")
+        && site_name(&page)? == site_name(site)?
+        && page.port() == site.port();
     belongs.then(|| without_fragment(page))
+}
+
+/// The sitemap addresses that are on the site, and how many are not: those are not fetched.
+fn sitemaps_of_site(addresses: &[String], site: &Url) -> (Vec<Url>, usize) {
+    let on_site: Vec<Url> = addresses
+        .iter()
+        .filter_map(|address| page_of_site(address, site))
+        .collect();
+    let elsewhere = addresses.len() - on_site.len();
+    (on_site, elsewhere)
 }
 
 /// False for an address whose path ends like a file to download or an asset.
@@ -664,10 +697,86 @@ pub fn is_a_page(url: &Url) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
     use super::*;
     use crate::fetch::http::test_server;
     use crate::guard::AddressPolicy;
+
+    /// A site that moved: under `127.0.0.1` every address but `/old` redirects to
+    /// `/home` under `localhost`, where the site is. Returns the `127.0.0.1` origin.
+    /// `/home` links to `/next`, to `/out` and to `/old` on the first host; `/out`
+    /// redirects there too.
+    pub(crate) async fn spawn_moved_site() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port is free");
+        let port = listener
+            .local_addr()
+            .expect("the listener has an address")
+            .port();
+        let page = |title: &str, links: &[String]| {
+            let anchors: String = links
+                .iter()
+                .map(|link| format!("<li><a href=\"{link}\">Go to {link}</a></li>"))
+                .collect();
+            let paragraph = format!("This is the page called {title}, served by the moved site. ");
+            format!(
+                "<html><head><title>{title}</title></head><body><h1>{title}</h1><p>{}</p><ul>{anchors}</ul></body></html>",
+                paragraph.repeat(12)
+            )
+        };
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/");
+                    let old_host = text.contains("\r\nhost: 127.0.0.1");
+                    let old = format!("http://127.0.0.1:{port}/old");
+                    let (status, location, body) = match path {
+                        "/old" => ("200 OK", None, page("Old", &[])),
+                        _ if old_host => (
+                            "302 Found",
+                            Some(format!("http://localhost:{port}/home")),
+                            String::new(),
+                        ),
+                        "/home" => (
+                            "200 OK",
+                            None,
+                            page("Home", &["/next".to_owned(), "/out".to_owned(), old]),
+                        ),
+                        "/next" => ("200 OK", None, page("Next", &["/home".to_owned()])),
+                        "/out" => ("302 Found", Some(old), String::new()),
+                        _ => (
+                            "404 Not Found",
+                            None,
+                            "<html><body>missing</body></html>".to_owned(),
+                        ),
+                    };
+                    let location = location
+                        .map(|target| format!("Location: {target}\r\n"))
+                        .unwrap_or_default();
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n{location}\r\n{body}",
+                        body.len()
+                    );
+                    // The client may hang up first; the test asserts on what it received.
+                    let _sent = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
 
     fn site() -> Url {
         Url::parse("https://www.example.org/guides/").expect("test address parses")
@@ -798,8 +907,110 @@ mod tests {
         );
         assert_eq!(kept("https://blog.example.org/a"), None);
         assert_eq!(kept("https://example.com/a"), None);
+        // Another port is another server, whatever the scheme.
+        assert_eq!(kept("https://www.example.org:8443/a"), None);
+        assert_eq!(kept("http://example.org:8080/a"), None);
+        let on_a_port = Url::parse("http://example.org:8080/").expect("test address parses");
+        assert!(page_of_site("http://www.example.org:8080/a", &on_a_port).is_some());
+        assert_eq!(page_of_site("http://example.org/a", &on_a_port), None);
+        assert_eq!(page_of_site("http://example.org:8081/a", &on_a_port), None);
         assert_eq!(kept("mailto:hello@example.org"), None);
         assert_eq!(kept("not an address"), None);
+    }
+
+    #[test]
+    fn sitemaps_on_another_site_are_left_out() {
+        let addresses = [
+            "https://example.org/sitemap.xml",
+            "https://cdn.example.net/sitemap.xml",
+            "http://www.example.org/news.xml",
+            "https://example.org:8443/sitemap.xml",
+            "http://169.254.169.254/latest/meta-data/",
+            "not an address",
+        ]
+        .map(str::to_owned);
+        let (on_site, elsewhere) = sitemaps_of_site(&addresses, &site());
+        let on_site: Vec<&str> = on_site.iter().map(Url::as_str).collect();
+        assert_eq!(
+            on_site,
+            [
+                "https://example.org/sitemap.xml",
+                "http://www.example.org/news.xml"
+            ]
+        );
+        assert_eq!(elsewhere, 4);
+    }
+
+    #[tokio::test]
+    async fn a_map_does_not_fetch_a_sitemap_declared_on_another_site() {
+        let origin = test_server::spawn().await;
+        // Under this name, the robots.txt of the server declares a sitemap on another host.
+        let start = format!("{}/site/", origin.replace("127.0.0.1", "localhost"));
+        let map = loopback_site(None)
+            .map(&start, 200, &WHOLE_SITE)
+            .await
+            .expect("the site is mapped");
+        assert_eq!(map.sitemap_files, 0, "{:?}", map.notes);
+        assert_eq!(map.from_sitemaps, 0);
+        assert!(
+            map.notes
+                .contains(&"1 sitemap addresses are not on the site and were not read".to_owned()),
+            "{:?}",
+            map.notes
+        );
+        assert!(
+            map.urls
+                .iter()
+                .all(|url| url.starts_with("http://localhost:")),
+            "{:?}",
+            map.urls
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crawl_goes_on_from_where_its_first_page_was_redirected() {
+        let asked = spawn_moved_site().await;
+        let moved = asked.replace("127.0.0.1", "localhost");
+        let crawl = loopback_site(None)
+            .crawl(request(&asked, 20))
+            .await
+            .expect("the site is crawled");
+
+        assert_eq!(crawl.host, "localhost");
+        let mut read: Vec<&str> = crawl
+            .pages
+            .iter()
+            .map(|page| page.reading.page_url.as_str())
+            .collect();
+        read.sort_unstable();
+        assert_eq!(read, [format!("{moved}/home"), format!("{moved}/next")]);
+        // The host first asked is no longer the site: its page is not read, and a
+        // redirect back to it is refused.
+        assert_eq!(
+            crawl.failures,
+            [format!(
+                "{moved}/out: redirects to another site ({asked}/old)"
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_map_lists_the_site_its_address_was_redirected_to() {
+        let asked = spawn_moved_site().await;
+        let moved = asked.replace("127.0.0.1", "localhost");
+        let map = loopback_site(None)
+            .map(&asked, 200, &WHOLE_SITE)
+            .await
+            .expect("the site is mapped");
+        assert_eq!(map.host, "localhost");
+        assert_eq!(
+            map.urls,
+            [
+                format!("{moved}/next"),
+                format!("{moved}/out"),
+                format!("{moved}/home")
+            ]
+        );
     }
 
     #[test]
