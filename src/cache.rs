@@ -3,6 +3,7 @@
 //! A crawl that ran out of time is called again; what it had read comes back from here.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,9 @@ pub const CACHE_DIRECTORY_VARIABLE: &str = "DEEPCRAWL_CACHE_DIR";
 const FORMAT: u32 = 1;
 /// Entries older than this are deleted, whatever age a caller would accept.
 pub const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Numbers the drafts of this process, so that two writes of one entry never share a file.
+static DRAFTS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CacheError {
@@ -116,13 +120,20 @@ impl Cache {
             .map_err(|error| failed(error.to_string()))?;
         // Written beside the entry and renamed over it, so a reader never sees half a file.
         let destination = self.entry_path(url, start);
-        let draft = destination.with_extension(format!("{}.tmp", std::process::id()));
-        tokio::fs::write(&draft, serialized)
-            .await
-            .map_err(|error| failed(error.to_string()))?;
-        tokio::fs::rename(&draft, &destination)
-            .await
-            .map_err(|error| failed(error.to_string()))
+        let draft = destination.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            DRAFTS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = match tokio::fs::write(&draft, serialized).await {
+            Ok(()) => tokio::fs::rename(&draft, &destination).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = written {
+            let _removed = tokio::fs::remove_file(&draft).await;
+            return Err(failed(error.to_string()));
+        }
+        Ok(())
     }
 
     /// Deletes the entries older than [`RETENTION`].
@@ -172,7 +183,7 @@ impl Cache {
 }
 
 /// True for the names this cache gives its files: a SHA-256 in hexadecimal, then `.json`,
-/// or `.<process>.tmp` for a draft left behind by a write that was interrupted.
+/// or `.<process>-<number>.tmp` for a draft left behind by a write that was interrupted.
 fn is_an_entry(file_name: &str) -> bool {
     let Some((digest, extension)) = file_name.split_once('.') else {
         return false;
@@ -296,11 +307,34 @@ mod tests {
         std::fs::remove_dir_all(&cache.directory).expect("the scratch directory is removed");
     }
 
+    #[tokio::test]
+    async fn the_same_page_stored_many_times_at_once_leaves_one_entry() {
+        let cache = scratch("together");
+        let page = address();
+        let read = reading();
+        let stored =
+            futures::future::join_all((0..32).map(|_| cache.store(&page, Start::Request, &read)))
+                .await;
+        assert!(stored.iter().all(Result::is_ok), "{stored:?}");
+        let files = std::fs::read_dir(&cache.directory)
+            .expect("the directory exists")
+            .count();
+        assert_eq!(files, 1, "no draft is left behind");
+        assert!(
+            cache
+                .load(&page, Start::Request, Duration::from_secs(60))
+                .await
+                .is_some()
+        );
+        std::fs::remove_dir_all(&cache.directory).expect("the scratch directory is removed");
+    }
+
     #[test]
     fn only_files_named_like_entries_are_swept() {
         let digest = "a".repeat(64);
         assert!(is_an_entry(&format!("{digest}.json")));
         assert!(is_an_entry(&format!("{digest}.4242.tmp")));
+        assert!(is_an_entry(&format!("{digest}.4242-7.tmp")));
         assert!(!is_an_entry(&format!("{digest}.txt")));
         assert!(!is_an_entry(&format!("{}.json", "a".repeat(63))));
         assert!(!is_an_entry(&format!("{}.json", "G".repeat(64))));
