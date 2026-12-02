@@ -107,7 +107,8 @@ jobs:
             if npm view "$name@$V" version >/dev/null 2>&1; then
               echo "$name@$V is already on npm"
             else
-              npm publish "$package" --provenance --access public --tag "$NPM_TAG"
+              # With "./": npm reads a bare "folder/file.tgz" as a GitHub repository.
+              npm publish "./$package" --provenance --access public --tag "$NPM_TAG"
             fi
           done
 
