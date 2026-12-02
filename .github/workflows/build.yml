@@ -1,5 +1,6 @@
-# Builds the deepcrawl executable for each platform, checks that it starts and answers,
-# and keeps it as an artifact, with its npm package for the platforms that are shipped.
+# Builds the deepcrawl executable for each platform, checks that it starts, answers and
+# reads real pages, and keeps it as an artifact, with its npm package for the platforms
+# that are shipped.
 # Nothing is published here: the Release workflow calls this one, then publishes.
 #
 # Run it on any commit by pushing a tag named build-<anything>.
@@ -81,6 +82,12 @@ jobs:
 
       - name: The executable starts and lists its tools
         run: node scripts/smoke.mjs ${{ steps.built.outputs.file }}
+
+      - name: The executable reads real pages
+        run: >
+          node scripts/read-page.mjs ${{ steps.built.outputs.file }}
+          "https://www.rust-lang.org/=Rust"
+          "https://docs.rs/tokio/latest/tokio/=tokio"
 
       - name: The launcher and the packaging scripts
         run: npm test
