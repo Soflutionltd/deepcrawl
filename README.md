@@ -56,7 +56,8 @@ Every tool describes its parameters to the agent; the server also sends instruct
 
 ## What it will not do
 
-- **Reach your machine or your network.** Only `http` and `https` addresses on the public internet are read. A local or private address, a host name that resolves to one, and every redirect to one are refused. What a page loads by itself inside a browser engine is filtered by that engine, which is weaker: do not use deepcrawl as a wall in front of an internal network.
+- **Reach your machine or your network.** Only `http` and `https` addresses on the public internet are read. A local or private address, a host name that resolves to one, and every redirect to one are refused. The browser engines send everything a page loads by itself through a local proxy of deepcrawl that applies the same rule. [SECURITY.md](SECURITY.md) says what this covers and what it does not.
+- **Fill your memory or your disk.** A page is read up to 10 MiB and one tool call downloads 100 MiB at most. `deepcrawl_clone` only writes into a folder that is new, empty or left by an earlier clone.
 - **Log in.** It keeps no cookies between calls and types into no password, card or one-time-code field.
 - **Solve CAPTCHAs.** A site that puts one in front of its pages is reported as not read.
 - **Pretend.** A page no engine could confirm comes back with a warning; a search or a read that was refused is an error, never an empty result.
@@ -70,6 +71,8 @@ Environment variables, set where the server is configured:
 | `DEEPCRAWL_PROXY` | `http://user:password@host:port`: every engine goes through this proxy. Only a proxy on the public internet is accepted. |
 | `DEEPCRAWL_CHROME` | Path of the Chrome executable to use instead of the installed one. |
 | `DEEPCRAWL_CACHE_DIR` | Where crawled pages (kept a day) and tracked pages are stored. Defaults to the cache folder of your system. |
+| `DEEPCRAWL_MAX_RESPONSE_BYTES` | The largest page read, in bytes once decompressed. Defaults to 10485760 (10 MiB). |
+| `DEEPCRAWL_MAX_TOTAL_BYTES` | How much one tool call may download, in bytes. Defaults to 104857600 (100 MiB). |
 
 ## Automatic updates
 
@@ -94,6 +97,11 @@ The bench reads a set of public sites through the real executable, from plain pa
 
 - **[brandcheck](https://github.com/Soflutionltd/BrandCheck)** - Check brand name availability across 27 platforms
 - **[depsonar](https://github.com/Soflutionltd/depsonar)** - Dependency audit, security scan, license check
+
+## Changelog and security
+
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version.
+- [SECURITY.md](SECURITY.md): how to report a vulnerability, and what the tool does and does not protect.
 
 ## License
 

@@ -2,6 +2,28 @@
 
 What changed for the people who use deepcrawl, most recent first. Dates are the day a version reached npm (from the npm registry) unless a line says otherwise. This file was rebuilt from the git history, the npm registry and the GitHub releases.
 
+## 2.0.0-beta.1
+
+A preview, published under the npm tag `next`: `npx -y deepcrawl-mcp@next`. `@latest` stays on 1.2.0.
+
+**The server is rewritten in Rust and ships as a native executable** (macOS on Apple silicon and Intel, Linux x64), installed by npm for your system. Node is still needed to start it; Playwright is no longer used.
+
+- **Three engines instead of two.** A page is read by a plain request, then by Moli, a headless browser engine compiled into the executable, then by the Chrome installed on your machine. A reading no engine could confirm says so.
+- **Five new tools**, nine in all: `deepcrawl_batch` (up to 20 pages in one call), `deepcrawl_search` (web and news search without an API key), `deepcrawl_extract` (the data of a page as JSON), `deepcrawl_screenshot`, and `deepcrawl_interact` (click, type, scroll and wait on a page before reading it).
+- `deepcrawl_scrape` reads PDFs as text, keeps or drops parts of a page by CSS selector, returns HTML on request, and with `trackChanges` says what changed since the last reading.
+- `deepcrawl_crawl` and `deepcrawl_map` obey `robots.txt` for the links they follow, keep to a part of a site with `includePaths`, `excludePaths` and `maxDepth`, and a crawl resumes from a cache on disk.
+- `DEEPCRAWL_PROXY` sends every engine through a proxy of yours, on the public internet only.
+
+What changes for the protections of 1.2.0 ([SECURITY.md](SECURITY.md) describes them as they are now):
+
+- **`DEEPCRAWL_ALLOW_PRIVATE` is gone.** No setting lets the server read a local address.
+- The local proxy that checks what a rendered page loads now serves the embedded engine as well as Chrome, counts the bytes of each tool call, and refuses any program that does not present the token of the page being read.
+- Chrome reads each page in a browser context of its own inside one Chrome kept for the life of the server, instead of a new browser per page.
+- A PDF may weigh 50 MB and a file of a clone 30 MB; a page stays at 10 MiB and a tool call at 100 MiB, with the same two variables.
+- A crawl reads 4 pages at a time, without the random delay of 1.x. The scope of a site tolerates `www` and `http`/`https` on the same port.
+- The cache of a crawl and the references of `trackChanges` are written to disk, under the cache folder of your system.
+- No `.mcpb` bundle yet: the MCP Registry stays on 1.x.
+
 ## 1.2.0 (2026-12-01)
 
 **Security fixes. They concern every earlier version, up to and including 1.1.1. Update.**
