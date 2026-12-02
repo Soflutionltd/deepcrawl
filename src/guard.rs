@@ -127,14 +127,26 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
     let nat64 = segments[0] == 0x64
         && segments[1] == 0xff9b
         && segments[2..6].iter().all(|segment| *segment == 0);
-    if nat64 {
-        let [high, low] = [segments[6].to_be_bytes(), segments[7].to_be_bytes()];
-        return is_public_v4(Ipv4Addr::new(high[0], high[1], low[0], low[1]));
+    // The IPv4-translated form ::ffff:0:a.b.c.d.
+    let translated = segments[..4].iter().all(|segment| *segment == 0)
+        && segments[4] == 0xffff
+        && segments[5] == 0;
+    if nat64 || translated {
+        return is_public_v4(embedded_v4(segments[6], segments[7]));
+    }
+    // 6to4 carries the IPv4 address of its gateway right after the 2002 prefix.
+    if segments[0] == 0x2002 {
+        return is_public_v4(embedded_v4(segments[1], segments[2]));
     }
     let unique_local = (segments[0] & 0xfe00) == 0xfc00;
     let link_local = (segments[0] & 0xffc0) == 0xfe80;
     let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
     !(address.is_multicast() || unique_local || link_local || documentation)
+}
+
+fn embedded_v4(high: u16, low: u16) -> Ipv4Addr {
+    let [high, low] = [high.to_be_bytes(), low.to_be_bytes()];
+    Ipv4Addr::new(high[0], high[1], low[0], low[1])
 }
 
 /// DNS resolver that drops every address the policy refuses.
@@ -210,6 +222,11 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:192.168.1.1",
             "64:ff9b::a00:1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "2002:7f00:1::1",
+            "2002:c0a8:101::1",
+            "2002:a9fe:a9fe::1",
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
@@ -229,6 +246,8 @@ mod tests {
             "2606:4700:4700::1111",
             "::ffff:1.1.1.1",
             "64:ff9b::101:101",
+            "::ffff:0:1.1.1.1",
+            "2002:101:101::1",
         ] {
             assert!(public(address), "{address} must be allowed");
         }
