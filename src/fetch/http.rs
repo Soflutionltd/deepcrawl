@@ -431,6 +431,22 @@ pub(crate) mod test_server {
                 "",
             ),
             "/site/private/secret" => site_page("Secret", &[]),
+            // Links that are allowed themselves and redirect, on the same site, to a page
+            // robots.txt disallows and to a page a pattern may leave out.
+            "/hop/" => site_page("Hop home", &["/hop/door", "/hop/side", "/hop/plain"]),
+            "/hop/door" => response(
+                "302 Found",
+                &format!("Location: {origin}/site/private/secret\r\n"),
+                "",
+            ),
+            "/hop/side" => response(
+                "302 Found",
+                &format!("Location: {origin}/hop/drafts/one\r\n"),
+                "",
+            ),
+            "/hop/drafts/one" => site_page("Draft one", &["/hop/drafts/two"]),
+            "/hop/drafts/two" => site_page("Draft two", &[]),
+            "/hop/plain" => site_page("Plain", &[]),
             // A page with a stylesheet that needs two more files, an image, and a missing image.
             "/clone/" => response(
                 "200 OK",

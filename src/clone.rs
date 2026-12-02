@@ -197,6 +197,10 @@ pub async fn clone_site(site: &Site, request: CloneRequest<'_>) -> Result<CloneR
             } else if page_of_site(address.as_str(), &home).is_none() {
                 failures.push(format!("{asked}: redirects to another site ({address})"));
                 continue;
+            } else if &address != asked && !robots.allows(&address) {
+                // A link that was allowed may redirect to a page robots.txt disallows.
+                left_by_robots += usize::from(known.insert(address.to_string()));
+                continue;
             }
             let file = local_path(&address, Kind::Page);
             page_files.insert(asked.to_string(), file.clone());
@@ -1109,6 +1113,33 @@ body { background: url( 'img/bg.png' ) } .i { mask: url(data:image/svg+xml;base6
             .await
             .expect("the page is cloned again");
         assert_eq!((again.assets_downloaded, again.assets_reused), (2, 2));
+        std::fs::remove_dir_all(output).expect("the scratch directory is removed");
+    }
+
+    #[tokio::test]
+    async fn a_clone_does_not_copy_a_page_robots_disallows_behind_a_redirect() {
+        let origin = test_server::spawn().await;
+        let output = scratch("redirect");
+        let start = format!("{origin}/hop/");
+        let report = clone_site(
+            &loopback_site(),
+            CloneRequest {
+                url: &start,
+                output: &output,
+                depth: 1,
+                max_pages: 20,
+                start: Start::Request,
+            },
+        )
+        .await
+        .expect("the site is cloned");
+
+        // /hop/door is allowed and redirects to /site/private/secret, which is not.
+        assert_eq!(
+            report.pages, 3,
+            "the first page, the draft and the plain page"
+        );
+        assert_eq!(report.left_by_robots, 1);
         std::fs::remove_dir_all(output).expect("the scratch directory is removed");
     }
 

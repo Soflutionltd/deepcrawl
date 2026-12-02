@@ -514,6 +514,18 @@ impl Site {
                         read.reading.page_url
                     ));
                     continue;
+                } else if &arrival != page {
+                    // A link that was allowed may redirect to a page that is not: where it
+                    // leads is judged as a link to that page would have been.
+                    let new = known.insert(arrival.to_string());
+                    if !request.scope.admits(&arrival) {
+                        out_of_scope += usize::from(new);
+                        continue;
+                    }
+                    if !robots.allows(&arrival) {
+                        left_by_robots += usize::from(new);
+                        continue;
+                    }
                 }
                 let arrived_at = arrival.to_string();
                 known.insert(arrived_at.clone());
@@ -1062,6 +1074,29 @@ pub(crate) mod tests {
         assert_eq!(crawl.not_visited, 0);
         assert!(!crawl.out_of_time);
         assert!(crawl.pages.iter().all(|page| !page.from_cache));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_page_left_out_is_not_kept() {
+        let origin = test_server::spawn().await;
+        let start = format!("{origin}/hop/");
+        let mut asked = request(&start, 20);
+        let drafts = scope(&[], &["/drafts/"], None);
+        asked.scope = &drafts;
+        let crawl = loopback_site(None)
+            .crawl(asked)
+            .await
+            .expect("the site is crawled");
+
+        // /hop/door leads to a page robots.txt disallows, /hop/side to one the pattern leaves out.
+        assert_eq!(paths(&crawl), ["/hop/", "/hop/plain"]);
+        assert_eq!(crawl.left_by_robots, 1);
+        assert_eq!(crawl.out_of_scope, 1);
+        assert!(crawl.failures.is_empty(), "{:?}", crawl.failures);
+        assert_eq!(
+            crawl.not_visited, 0,
+            "the links of a page left out are not followed"
+        );
     }
 
     #[tokio::test]
