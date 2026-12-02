@@ -37,6 +37,8 @@ pub const LEASE_PASSWORD: &str = "deepcrawl";
 const HEAD_LIMIT: usize = 64 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection may stay open without the remote side sending anything.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const CHUNK: usize = 16 * 1024;
 /// Headers that speak to a proxy, not to the site: never passed on.
 const HOP_HEADERS: [&str; 3] = ["proxy-authorization", "proxy-connection", "connection"];
@@ -96,7 +98,9 @@ impl Upstream {
                     .map_err(|error| error.to_string())?
                     .with_root_certificates(roots)
                     .with_no_client_auth();
-            let name = ServerName::try_from(host.clone()).map_err(|error| error.to_string())?;
+            // An IPv6 address is written between brackets in a URL, and without them here.
+            let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
+                .map_err(|error| error.to_string())?;
             Some((TlsConnector::from(Arc::new(config)), name))
         } else {
             None
@@ -299,6 +303,11 @@ impl Request {
     /// Where the request goes: the authority of a CONNECT, the absolute URL otherwise.
     fn destination(&self, policy: AddressPolicy) -> Result<Url, Refusal> {
         let raw = if self.method == "CONNECT" {
+            // A host and a port, nothing else: what is checked here must be all a proxy
+            // further on could read in the target.
+            if self.target.contains(['/', '\\', '?', '#', '@']) {
+                return Err(Refusal::Malformed);
+            }
             format!("https://{}/", self.target)
         } else {
             self.target.clone()
@@ -306,6 +315,18 @@ impl Request {
         let url = Url::parse(&raw).map_err(|_| Refusal::Malformed)?;
         check_url(&url, policy)?;
         Ok(url)
+    }
+
+    /// How many bytes of body follow the head of a request that is not a tunnel.
+    fn body_length(&self) -> Result<u64, Refusal> {
+        // A body without a stated length cannot be told from a second request.
+        if self.header("transfer-encoding").is_some() {
+            return Err(Refusal::Malformed);
+        }
+        match self.header("content-length") {
+            Some(length) => length.parse().map_err(|_| Refusal::Malformed),
+            None => Ok(0),
+        }
     }
 
     /// The head as it is sent on: with the path alone for the site itself, with the whole
@@ -328,9 +349,7 @@ impl Request {
             head.push_str(&format!("Proxy-Authorization: {authorization}\r\n"));
         }
         head.push_str("Connection: close\r\n\r\n");
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(&self.rest);
-        bytes
+        head.into_bytes()
     }
 }
 
@@ -406,7 +425,7 @@ async fn relay(
     if request.method == "CONNECT" {
         let mut early = Vec::new();
         if let Some(proxy) = upstream {
-            early = ask_for_tunnel(&mut remote, &request.target, proxy).await?;
+            early = ask_for_tunnel(&mut remote, &authority(&url)?, proxy).await?;
         }
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -415,16 +434,34 @@ async fn relay(
         remote.write_all(&request.rest).await.map_err(unreachable)?;
         if budget.spend(early.len() as u64).is_ok() {
             client.write_all(&early).await.map_err(unreachable)?;
-            tunnel(client, remote, budget).await;
+            tunnel(client, remote, budget, u64::MAX).await;
         }
     } else {
+        // One request and its body, no more: a second request written behind the first
+        // would reach the site, or the proxy, without having been checked.
+        let body = request.body_length()?;
+        let arrived = request
+            .rest
+            .len()
+            .min(usize::try_from(body).unwrap_or(usize::MAX));
         remote
             .write_all(&request.forwarded(&url, upstream))
             .await
             .map_err(unreachable)?;
-        tunnel(client, remote, budget).await;
+        remote
+            .write_all(&request.rest[..arrived])
+            .await
+            .map_err(unreachable)?;
+        tunnel(client, remote, budget, body - arrived as u64).await;
     }
     Ok(())
+}
+
+/// `host:port` as the gate read it, for the proxy that is asked for the tunnel.
+fn authority(url: &Url) -> Result<String, Refusal> {
+    let host = url.host_str().ok_or(GuardError::MissingHost)?;
+    let port = url.port_or_known_default().ok_or(Refusal::Malformed)?;
+    Ok(format!("{host}:{port}"))
 }
 
 /// Opens a connection to the host of the URL, on an address the policy accepts: the
@@ -461,10 +498,11 @@ async fn through(proxy: &Upstream, policy: AddressPolicy) -> Result<Box<dyn Stre
     let stream = connect(&address, policy).await?;
     match &proxy.tls {
         Some((connector, name)) => {
-            let encrypted = connector
-                .connect(name.clone(), stream)
-                .await
-                .map_err(|error| Refusal::Unreachable(format!("the proxy: {error}")))?;
+            let encrypted =
+                tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name.clone(), stream))
+                    .await
+                    .map_err(|_| Refusal::Unreachable("the proxy: no answer".to_owned()))?
+                    .map_err(|error| Refusal::Unreachable(format!("the proxy: {error}")))?;
             Ok(Box::new(encrypted))
         }
         None => Ok(Box::new(stream)),
@@ -505,21 +543,29 @@ async fn ask_for_tunnel(
     }
 }
 
-/// Carries bytes both ways until the remote side is done or the call is over its budget.
-async fn tunnel(client: &mut TcpStream, remote: Box<dyn Stream>, budget: &Budget) {
-    let (mut from_client, mut to_client) = client.split();
+/// Carries bytes both ways, `upload_limit` at most from the engine, until the remote
+/// side is done, stays silent for too long, or the call is over its budget.
+async fn tunnel(
+    client: &mut TcpStream,
+    remote: Box<dyn Stream>,
+    budget: &Budget,
+    upload_limit: u64,
+) {
+    let (from_client, mut to_client) = client.split();
     let (mut from_remote, mut to_remote) = tokio::io::split(remote);
     let upload = async {
         // Either side hanging up ends the exchange; neither is an error to report.
-        let _copied = tokio::io::copy(&mut from_client, &mut to_remote).await;
+        let _copied = tokio::io::copy(&mut from_client.take(upload_limit), &mut to_remote).await;
         let _closed = to_remote.shutdown().await;
     };
     let download = async {
         let mut chunk = vec![0u8; CHUNK];
         loop {
-            let read = match from_remote.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => read,
+            // A site that keeps a connection open and says nothing is not waited for forever.
+            let read = match tokio::time::timeout(IDLE_TIMEOUT, from_remote.read(&mut chunk)).await
+            {
+                Ok(Ok(0) | Err(_)) | Err(_) => break,
+                Ok(Ok(read)) => read,
             };
             if budget.spend(read as u64).is_err()
                 || to_client.write_all(&chunk[..read]).await.is_err()
@@ -639,6 +685,59 @@ mod tests {
             let reply = exchange(lease.server(), request.clone()).await;
             assert!(reply.starts_with("HTTP/1.1 403"), "{request} got {reply}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_target_is_a_host_and_a_port_and_nothing_else() {
+        let policy = AddressPolicy::PublicAndLoopback;
+        let proxy_address = test_server::spawn_proxy().await;
+        let proxy = Proxy::parse(&format!("http://buyer:s3cret@{proxy_address}"), policy)
+            .await
+            .expect("the tests may use a local proxy");
+        let gate = Gate::new(policy, Some(proxy));
+        let lease = gate.lease(roomy()).await.expect("the gate opens");
+        for target in [
+            "example.com/@10.0.0.1:80",
+            "example.com#@10.0.0.1:80",
+            "example.com?@10.0.0.1:80",
+            "example.com\\@10.0.0.1:80",
+            "user@example.com:443",
+        ] {
+            let reply = exchange(
+                lease.server(),
+                format!(
+                    "CONNECT {target} HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
+                    basic(lease.token(), LEASE_PASSWORD)
+                ),
+            )
+            .await;
+            assert!(reply.starts_with("HTTP/1.1 400"), "{target} got {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_request_behind_the_first_is_not_sent_on() {
+        let origin = test_server::spawn().await;
+        let gate = Gate::new(AddressPolicy::PublicAndLoopback, None);
+        let lease = gate.lease(roomy()).await.expect("the gate opens");
+        let authorization = basic(lease.token(), LEASE_PASSWORD);
+        let reply = exchange(
+            lease.server(),
+            format!(
+                "GET {origin}/ HTTP/1.1\r\nHost: test\r\nProxy-Authorization: {authorization}\r\n\r\nGET {origin}/site/ HTTP/1.1\r\nHost: test\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(reply.matches("HTTP/1.1 200").count(), 1, "got {reply}");
+
+        let chunked = exchange(
+            lease.server(),
+            format!(
+                "POST {origin}/ HTTP/1.1\r\nHost: test\r\nProxy-Authorization: {authorization}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(chunked.starts_with("HTTP/1.1 400"), "got {chunked}");
     }
 
     #[tokio::test]
