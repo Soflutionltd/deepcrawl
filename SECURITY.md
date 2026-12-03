@@ -48,7 +48,7 @@ The checks are covered by the tests of the repository (`cargo test`), which run 
 
 ## Automatic updates
 
-The supervisor (`bin/supervise.cjs`) installs new versions of `deepcrawl-mcp` from the npm registry and runs them without asking. Before it uses one, it checks where it comes from (since the version after 2.0.0-beta.1):
+The supervisor (`bin/supervise.cjs`) installs new versions of `deepcrawl-mcp` from the npm registry and runs them without asking. Before it uses one, it checks where it comes from (since 2.0.0-beta.2):
 
 - the update is installed with `--ignore-scripts`: nothing of it runs before the checks;
 - `npm audit signatures` must find every installed package signed by the registry and every provenance attestation genuine;

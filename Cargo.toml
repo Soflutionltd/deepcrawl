@@ -1,6 +1,6 @@
 [package]
 name = "deepcrawl"
-version = "2.0.0-beta.1"
+version = "2.0.0-beta.2"
 edition = "2024"
 description = "MCP server that reads public web pages as clean markdown, without an API key."
 license = "MIT"

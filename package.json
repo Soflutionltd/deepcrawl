@@ -1,6 +1,6 @@
 {
   "name": "deepcrawl-mcp",
-  "version": "2.0.0-beta.1",
+  "version": "2.0.0-beta.2",
   "description": "MCP server that reads the public web for an agent: scrape, crawl, search, extract, screenshot, interact and clone. Runs on your machine, no API key.",
   "type": "module",
   "main": "dist/index.js",
@@ -19,9 +19,9 @@
     "test": "node --test test/*.test.mjs"
   },
   "optionalDependencies": {
-    "deepcrawl-mcp-darwin-arm64": "2.0.0-beta.1",
-    "deepcrawl-mcp-darwin-x64": "2.0.0-beta.1",
-    "deepcrawl-mcp-linux-x64": "2.0.0-beta.1"
+    "deepcrawl-mcp-darwin-arm64": "2.0.0-beta.2",
+    "deepcrawl-mcp-darwin-x64": "2.0.0-beta.2",
+    "deepcrawl-mcp-linux-x64": "2.0.0-beta.2"
   },
   "keywords": [
     "mcp",
