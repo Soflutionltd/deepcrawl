@@ -52,6 +52,10 @@ folder. The copies gave 36 of them, corrected here without changing what the cod
   name a deprecated constant is removed.
 - `rust-openssl/openssl-sys/src/lib.rs`: a `#[path]` attribute without effect is removed.
 
+One dependency is newer than the one Moli v1.1.28 asks for: `rusqlite` 0.43.0 instead of 0.40.2,
+in the six `Cargo.toml` of Moli that name it. It brings `libsqlite3-sys` 0.40.0, whose SQLite
+no longer has the flaw of RUSTSEC-2026-0459 (fixed from 0.39.0).
+
 ## What is still downloaded when building
 
 The V8 JavaScript engine is not built from source: the build script of the `v8` crate
