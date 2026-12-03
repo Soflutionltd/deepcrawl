@@ -13,7 +13,7 @@ A preview, published under the npm tag `next`: `npx -y deepcrawl-mcp@next`. `@la
 - `deepcrawl_scrape` reads PDFs and Word, Excel and PowerPoint documents (.docx, .xlsx, .pptx; office documents not yet on npm) as text, keeps or drops parts of a page by CSS selector, returns HTML on request, and with `trackChanges` says what changed since the last reading.
 - `deepcrawl_crawl` and `deepcrawl_map` obey `robots.txt` for the links they follow, keep to a part of a site with `includePaths`, `excludePaths` and `maxDepth`, and a crawl resumes from a cache on disk.
 - `DEEPCRAWL_PROXY` sends every engine through a proxy of yours, on the public internet only.
-- **From a terminal**, without an MCP client: `deepcrawl-mcp scrape`, `crawl` and `map` print what their tools return, and `deepcrawl-mcp init` declares the server in Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex, keeping a copy of every file it changes. (Not yet on npm: added after the first build of this beta.)
+- **From a terminal**, without an MCP client: `deepcrawl-mcp scrape`, `crawl` and `map` print what their tools return, and `deepcrawl-mcp init` declares the server in Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex, keeping a copy of each file as it was before. (Not yet on npm: added after the first build of this beta.)
 
 What changes for the protections of 1.2.0 ([SECURITY.md](SECURITY.md) describes them as they are now):
 

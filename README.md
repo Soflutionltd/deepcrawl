@@ -28,7 +28,7 @@ deepcrawl is one native executable. It reads a page with the cheapest engine tha
 ```bash
 npx -y deepcrawl-mcp@latest init
 ```
-It declares deepcrawl in Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex, those it finds. What a configuration file already holds is kept, and the file as it was is copied beside it (`.before-deepcrawl`) before it is changed; Claude Code is asked through its own `claude mcp add`. `--dry-run` says what would change and changes nothing; `--client cursor` keeps to one client.
+It declares deepcrawl in Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex, those it finds. What a configuration file already holds is kept, in its order and re-indented with two spaces, and the file as it was before deepcrawl first changed it is copied beside it (`.before-deepcrawl`). A file that could not be written back as it is (comments, a key given twice, a number too large) is left alone, with the reason; Claude Code is asked through its own `claude mcp add`. `--dry-run` says what would change and changes nothing; `--client cursor` keeps to one client.
 
 **By hand, in any MCP client:**
 ```json

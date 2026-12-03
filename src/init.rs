@@ -238,7 +238,7 @@ fn report(client: Client, done: &Done, dry_run: bool) -> String {
     };
     match &done.kept {
         Some(kept) => format!(
-            "{line} (the file as it was before deepcrawl changed it: {})",
+            "{line} (the file as it was before deepcrawl first changed it: {})",
             kept.display()
         ),
         None => line,
@@ -274,6 +274,17 @@ fn declare_in_json(file: &Path, dry_run: bool) -> Result<Done, String> {
             )
         })?,
     };
+    // What would not come back as it is written is not rewritten: a number too large
+    // for this program, a key given twice, a character written as an escape.
+    if let Some(text) = &before
+        && !text.trim().is_empty()
+        && serde_json::to_string(&root).ok() != Some(without_layout(text))
+    {
+        return Err(format!(
+            "{} holds something that would not be written back as it is (a very large number, a key given twice or an escaped character): add the server by hand",
+            file.display()
+        ));
+    }
     let Value::Object(settings) = &mut root else {
         return Err(format!("{} does not hold a JSON object", file.display()));
     };
@@ -311,6 +322,28 @@ fn declare_in_json(file: &Path, dry_run: bool) -> Result<Done, String> {
     let text = serde_json::to_string_pretty(&root)
         .map_err(|error| format!("the configuration could not be written out ({error})"))?;
     finish(file, change, &format!("{text}\n"), dry_run)
+}
+
+/// JSON without the spaces and line breaks between its values.
+fn without_layout(json: &str) -> String {
+    let mut compact = String::with_capacity(json.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for character in json.chars() {
+        if in_string {
+            compact.push(character);
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if !character.is_ascii_whitespace() {
+            in_string = character == '"';
+            compact.push(character);
+        }
+    }
+    compact
 }
 
 fn declare_in_toml(file: &Path, dry_run: bool) -> Result<Done, String> {
@@ -395,6 +428,10 @@ fn finish(file: &Path, change: Change, text: &str, dry_run: bool) -> Result<Done
 /// Replaces the file in one step, after copying it as it was. Returns that copy.
 fn store(file: &Path, text: &str) -> Result<Option<PathBuf>, String> {
     let failed = |what: &str, error: std::io::Error| format!("{what} ({error})");
+    // A link to a file that is gone would be replaced by a file: left to the user.
+    if !file.exists() && file.symlink_metadata().is_ok() {
+        return Err("it is a link to a file that does not exist".to_owned());
+    }
     // A configuration kept elsewhere and linked from here is written where it really is.
     let target = if file.exists() {
         std::fs::canonicalize(file)
@@ -620,6 +657,36 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_would_not_be_written_back_as_it_is_is_left_alone() {
+        let home = Home::new("faithful");
+        for before in [
+            r#"{"limit": 18446744073709551617, "mcpServers": {}}"#,
+            r#"{"key": 1, "key": 2}"#,
+            r#"{"name": "caf\u00e9"}"#,
+        ] {
+            let file = home.write(Client::Cursor, before);
+            let refusal = declare(Client::Cursor, &home.0, false);
+            assert!(
+                refusal
+                    .as_ref()
+                    .is_err_and(|error| error.contains("would not be written back")),
+                "{before}: {refusal:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&file).expect("the file is there"),
+                before
+            );
+        }
+        // Layout alone is no obstacle, nor a quote or a brace inside a string.
+        home.write(
+            Client::Cursor,
+            "{\n\t\"note\": \"a \\\"quoted\\\" { brace }, kept\",\n\t\"ratio\": 1.5,\n\t\"on\": true\n}\n",
+        );
+        let done = declare(Client::Cursor, &home.0, false).expect("the server is declared");
+        assert_eq!(done.change, Change::Added);
+    }
+
+    #[test]
     fn a_trial_run_says_what_would_change_and_writes_nothing() {
         let home = Home::new("trial");
         let done = declare(Client::Cursor, &home.0, true).expect("the file is read");
@@ -687,6 +754,29 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         use super::*;
+
+        #[test]
+        fn a_link_to_a_file_that_is_gone_is_left_as_it_is() {
+            let home = Home::new("broken-link");
+            let link = home.file(Client::Gemini);
+            std::fs::create_dir_all(link.parent().expect("the file is in a folder"))
+                .expect("the folder is created");
+            std::os::unix::fs::symlink(home.0.home.join("gone.json"), &link)
+                .expect("the link is made");
+            let refusal = declare(Client::Gemini, &home.0, false);
+            assert!(
+                refusal
+                    .as_ref()
+                    .is_err_and(|error| error.contains("link to a file that does not exist")),
+                "{refusal:?}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .expect("the link is there")
+                    .file_type()
+                    .is_symlink()
+            );
+        }
 
         #[test]
         fn a_file_only_its_owner_may_read_stays_so_and_a_link_stays_a_link() {
