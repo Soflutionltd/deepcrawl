@@ -33,6 +33,9 @@ const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PART_BYTES: u64 = 128 * 1024 * 1024;
 /// How every zip archive starts, and an office document is one.
 const ZIP_SIGNATURE: &[u8] = b"PK\x03\x04";
+/// How a file in the format Office wrote before 2007 starts (.doc, .xls, .ppt), which is
+/// also the envelope of a document protected by a password.
+const OLDER_SIGNATURE: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 /// Where the name of the first file of a zip archive starts, and where its length is.
 const FIRST_NAME: usize = 30;
 const FIRST_NAME_LENGTH: usize = 26;
@@ -65,7 +68,7 @@ pub enum OfficeError {
 
 /// Which office document a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
+enum Kind {
     Word,
     Sheets,
     Slides,
@@ -97,16 +100,18 @@ pub fn may_be_office(start: &[u8]) -> bool {
     FIRST_NAMES.iter().any(|known| name.starts_with(known))
 }
 
-/// The kind of office document these bytes are, whatever the server called them. The
-/// names of the files of a zip archive are written in it as they are: the archive is
-/// not opened here.
-pub fn kind_of(bytes: &[u8]) -> Option<Kind> {
-    if !bytes.starts_with(ZIP_SIGNATURE) {
-        return None;
+/// True when these bytes are an office document, whatever the server called them: one
+/// this program reads, or one it can only say why it does not read. The names of the
+/// files of a zip archive are written in it as they are: the archive is not opened
+/// here, and which kind of document it is is left to the reader.
+pub fn looks_like_office(bytes: &[u8]) -> bool {
+    if bytes.starts_with(OLDER_SIGNATURE) {
+        return true;
     }
-    [Kind::Word, Kind::Sheets, Kind::Slides]
-        .into_iter()
-        .find(|kind| memmem::find(bytes, kind.main_part().as_bytes()).is_some())
+    bytes.starts_with(ZIP_SIGNATURE)
+        && [Kind::Word, Kind::Sheets, Kind::Slides]
+            .into_iter()
+            .any(|kind| memmem::find(bytes, kind.main_part().as_bytes()).is_some())
 }
 
 /// What the reader writes out.
@@ -191,9 +196,20 @@ type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
 
 /// The text of an office document as markdown; empty when it has none.
 fn to_markdown(bytes: &[u8]) -> Result<String, String> {
-    let kind = kind_of(bytes).ok_or("not a Word, Excel or PowerPoint document")?;
+    if bytes.starts_with(OLDER_SIGNATURE) {
+        return Err(
+            "it is protected by a password, or in the older .doc, .xls or .ppt format, which is not read"
+                .to_owned(),
+        );
+    }
     let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|error| format!("not a zip archive: {error}"))?;
+        .map_err(|error| format!("not a Word, Excel or PowerPoint document: {error}"))?;
+    // By the parts the archive lists, not by its bytes: a presentation may carry a
+    // Word document inside it.
+    let kind = [Kind::Word, Kind::Sheets, Kind::Slides]
+        .into_iter()
+        .find(|kind| archive.index_for_name(kind.main_part()).is_some())
+        .ok_or("not a Word, Excel or PowerPoint document")?;
     // A few kilobytes can declare gigabytes: refused before anything is unpacked.
     let mut declared: u64 = 0;
     for index in 0..archive.len() {
@@ -696,14 +712,63 @@ pub(crate) mod tests {
 
     #[test]
     fn a_document_is_recognised_by_what_it_holds_not_by_its_name() {
-        assert_eq!(kind_of(&sample_docx("")), Some(Kind::Word));
+        assert!(looks_like_office(&sample_docx("")));
         assert!(may_be_office(&sample_docx("")));
         let other = archive(&[("readme.txt", "word/ is a folder name")]);
-        assert_eq!(kind_of(&other), None);
+        assert!(!looks_like_office(&other));
         assert!(!may_be_office(&other));
-        assert_eq!(kind_of(b"<html>word/document.xml</html>"), None);
+        assert!(!looks_like_office(b"<html>word/document.xml</html>"));
         assert!(!may_be_office(b"PK\x03\x04"));
         assert!(!may_be_office(b""));
+    }
+
+    #[test]
+    fn a_document_protected_by_a_password_or_in_the_older_format_is_said_so() {
+        let older = [OLDER_SIGNATURE, &[0u8; 64]].concat();
+        assert!(looks_like_office(&older));
+        let refusal = to_markdown(&older).expect_err("it is not read");
+        assert!(refusal.contains("protected by a password"), "{refusal}");
+    }
+
+    #[test]
+    fn a_presentation_that_carries_a_word_document_is_read_as_a_presentation() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        // First, and as it is: the bytes of the presentation name a Word part before its own.
+        writer
+            .start_file("ppt/embeddings/notes.docx", stored)
+            .expect("the part is started");
+        writer
+            .write_all(&sample_docx(&paragraph("carried")))
+            .expect("the part is written");
+        for (name, content) in [
+            (
+                "ppt/presentation.xml",
+                r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:p="p" xmlns:a="a"><p:sp><p:txBody><a:p><a:r><a:t>shown</a:t></a:r></a:p></p:txBody></p:sp></p:sld>"#,
+            ),
+        ] {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .expect("the part is started");
+            writer
+                .write_all(content.as_bytes())
+                .expect("the part is written");
+        }
+        let presentation = writer.finish().expect("the archive is closed").into_inner();
+        assert!(looks_like_office(&presentation));
+        assert_eq!(
+            to_markdown(&presentation).expect("the presentation is read"),
+            "## Slide 1\n\nshown"
+        );
     }
 
     #[test]
@@ -781,7 +846,7 @@ pub(crate) mod tests {
             ("ppt/slides/slide2.xml", &slide("First shown", "<a:p/>")),
             ("ppt/slides/slide3.xml", r#"<p:sld xmlns:p="p"/>"#),
         ]);
-        assert_eq!(kind_of(&presentation), Some(Kind::Slides));
+        assert!(looks_like_office(&presentation));
         assert_eq!(
             to_markdown(&presentation).expect("the presentation is read"),
             "## Slide 1: First shown\n\n## Slide 2: Second shown\n\none line\n\nanother"
@@ -820,7 +885,7 @@ pub(crate) mod tests {
             ),
             ("xl/worksheets/sheet2.xml", &sheet("")),
         ]);
-        assert_eq!(kind_of(&workbook), Some(Kind::Sheets));
+        assert!(looks_like_office(&workbook));
         assert_eq!(
             to_markdown(&workbook).expect("the workbook is read"),
             "## Stock\n\n| Item | Count |\n| --- | --- |\n| Bolts | 3 |\n| Nuts | 2.5 |"

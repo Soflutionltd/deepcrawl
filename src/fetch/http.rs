@@ -171,7 +171,7 @@ impl HttpFetcher {
                 final_url: answer.final_url,
             });
         }
-        if answer.status.is_success() && office::kind_of(&answer.bytes).is_some() {
+        if answer.status.is_success() && office::looks_like_office(&answer.bytes) {
             return Ok(Fetched::Office {
                 bytes: answer.bytes,
                 final_url: answer.final_url,
@@ -602,10 +602,7 @@ mod tests {
             .expect("the file is served")
         {
             Fetched::Office { bytes, final_url } => {
-                assert_eq!(
-                    crate::office::kind_of(&bytes),
-                    Some(crate::office::Kind::Word)
-                );
+                assert!(crate::office::looks_like_office(&bytes));
                 assert_eq!(final_url, minutes);
             }
             other => panic!("not read as an office document: {other:?}"),
