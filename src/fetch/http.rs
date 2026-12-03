@@ -13,6 +13,7 @@ use url::Url;
 use super::{Engine, EngineError, FetchedPage};
 use crate::budget::{Budget, BudgetError};
 use crate::guard::{AddressPolicy, GuardError, GuardedResolver, check_host, check_url};
+use crate::office::{self, MAX_OFFICE_BYTES};
 use crate::pdf::{MAX_PDF_BYTES, looks_like_pdf};
 use crate::proxy::Proxy;
 
@@ -31,6 +32,11 @@ pub enum Fetched {
     Page(FetchedPage),
     /// A PDF document, as the bytes the server sent.
     Pdf {
+        bytes: Vec<u8>,
+        final_url: Url,
+    },
+    /// A Word, Excel or PowerPoint document, as the bytes the server sent.
+    Office {
         bytes: Vec<u8>,
         final_url: Url,
     },
@@ -125,7 +131,7 @@ impl HttpFetcher {
         })
     }
 
-    /// Fetches a page. A PDF at that address is an error here: see [`HttpFetcher::fetch_any`].
+    /// Fetches a page. A document at that address is an error here: see [`HttpFetcher::fetch_any`].
     #[cfg(test)]
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, EngineError> {
         match self.fetch_any(url).await? {
@@ -133,10 +139,13 @@ impl HttpFetcher {
             Fetched::Pdf { .. } => Err(EngineError::Failed(
                 "a PDF document, not a web page".to_owned(),
             )),
+            Fetched::Office { .. } => Err(EngineError::Failed(
+                "an office document, not a web page".to_owned(),
+            )),
         }
     }
 
-    /// Fetches what is at the address: a page, or the PDF document served there.
+    /// Fetches what is at the address: a page, or the PDF or office document served there.
     pub async fn fetch_any(&self, url: &Url) -> Result<Fetched, EngineError> {
         let page_limit = Budget::current().response_limit();
         // A document is allowed more than a page: which one this is shows in its first bytes.
@@ -144,6 +153,8 @@ impl HttpFetcher {
             .get(url, |start| {
                 if looks_like_pdf(start) {
                     page_limit.max(MAX_PDF_BYTES as u64)
+                } else if office::may_be_office(start) {
+                    page_limit.max(MAX_OFFICE_BYTES as u64)
                 } else {
                     page_limit
                 }
@@ -156,6 +167,12 @@ impl HttpFetcher {
         }
         if answer.status.is_success() && looks_like_pdf(&answer.bytes) {
             return Ok(Fetched::Pdf {
+                bytes: answer.bytes,
+                final_url: answer.final_url,
+            });
+        }
+        if answer.status.is_success() && office::kind_of(&answer.bytes).is_some() {
+            return Ok(Fetched::Office {
                 bytes: answer.bytes,
                 final_url: answer.final_url,
             });
@@ -463,6 +480,12 @@ pub(crate) mod test_server {
             "/clone/fonts/a.woff2" => typed_response("200 OK", "font/woff2", "", b"wOF2\x00\x01\xff\xfe"),
             "/clone/logo.png" => typed_response("200 OK", "image/png", "", LOGO_BYTES),
             // Served without the extension and under a wrong type: only its bytes say what it is.
+            "/minutes" => typed_response(
+                "200 OK",
+                "application/octet-stream",
+                "",
+                &crate::office::tests::sample_docx("<w:p><w:r><w:t>Minutes</w:t></w:r></w:p>"),
+            ),
             "/report" => typed_response(
                 "200 OK",
                 "application/octet-stream",
@@ -568,6 +591,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_office_document_is_handed_over_whatever_the_server_calls_it() {
+        let origin = test_server::spawn().await;
+        let fetcher =
+            HttpFetcher::new(AddressPolicy::PublicAndLoopback).expect("the client builds");
+        let minutes = address(&origin, "/minutes");
+        match fetcher
+            .fetch_any(&minutes)
+            .await
+            .expect("the file is served")
+        {
+            Fetched::Office { bytes, final_url } => {
+                assert_eq!(
+                    crate::office::kind_of(&bytes),
+                    Some(crate::office::Kind::Word)
+                );
+                assert_eq!(final_url, minutes);
+            }
+            other => panic!("not read as an office document: {other:?}"),
+        }
+        fetcher
+            .fetch(&minutes)
+            .await
+            .expect_err("an office document is not a page");
+    }
+
+    #[tokio::test]
     async fn a_pdf_is_handed_over_as_a_document_whatever_the_server_calls_it() {
         let origin = test_server::spawn().await;
         let fetcher =
@@ -582,6 +631,7 @@ mod tests {
                 assert_eq!(bytes, crate::pdf::tests::sample_pdf("Quarterly report"));
                 assert_eq!(final_url, report);
             }
+            Fetched::Office { .. } => panic!("read as an office document"),
             Fetched::Page(page) => panic!("read as a page: {}", page.html),
         }
         let error = fetcher

@@ -14,6 +14,8 @@ path = "src/main.rs"
 # only: Cargo.lock keeps them at the versions Moli was released and tested with.
 [dependencies]
 base64 = "0.22"
+# Spreadsheets, for the office documents read as text.
+calamine = { version = "0.39.0", features = ["dates"] }
 chromiumoxide = "0.9.1"
 clap = { version = "4", features = ["derive"] }
 dom_smoothie = "0.20.0"
@@ -21,6 +23,8 @@ flate2 = "1"
 futures = "0.3"
 hex = "0.4.3"
 html-to-markdown-rs = "3.24.0"
+# The version the HTTP client already brings in.
+memchr = "2"
 pdf-extract = "0.12.1"
 percent-encoding = "2"
 # The Moli browser engine, compiled in. It is not published on crates.io: its source, at the
@@ -41,6 +45,8 @@ toml_edit = "0.25.15"
 # The versions the HTTP client already brings in: nothing more is compiled.
 tokio-rustls = "0.26"
 webpki-roots = "1"
+# The version and the features calamine asks for: office documents are zip archives.
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "process", "signal", "sync", "fs"] }
 # Not above the version of the copy Moli patches in, below.
 url = "2.5.8"

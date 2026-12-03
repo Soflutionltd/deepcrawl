@@ -145,7 +145,9 @@ async fn web(ladder: &Ladder, asked: &Asked<'_>) -> Result<Found, String> {
 
     let plain = match ladder.http().fetch_any(&address).await {
         Ok(Fetched::Page(page)) => read_duckduckgo(&page.html),
-        Ok(Fetched::Pdf { .. }) => Err("answered with a document".to_owned()),
+        Ok(Fetched::Pdf { .. } | Fetched::Office { .. }) => {
+            Err("answered with a document".to_owned())
+        }
         Err(error) => Err(error.to_string()),
     };
     let refusal = match plain {

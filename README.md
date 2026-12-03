@@ -48,7 +48,7 @@ Node 18.17 or later is needed to start it; the server itself is the executable n
 
 | Tool | What it does |
 |------|--------------|
-| `deepcrawl_scrape` | One page as clean markdown, with its title, description, images and links. Reads PDFs as text. `includeTags` and `excludeTags` keep or drop parts of the page by CSS selector; `format` returns its HTML instead, cleaned (`html`) or as received (`rawHtml`). `trackChanges` says what changed since the last tracked reading. |
+| `deepcrawl_scrape` | One page as clean markdown, with its title, description, images and links. Reads PDFs and Word, Excel and PowerPoint documents (.docx, .xlsx, .pptx) as text. `includeTags` and `excludeTags` keep or drop parts of the page by CSS selector; `format` returns its HTML instead, cleaned (`html`) or as received (`rawHtml`). `trackChanges` says what changed since the last tracked reading. |
 | `deepcrawl_batch` | Up to 20 pages in one call, four at a time, in the order asked. |
 | `deepcrawl_search` | A web or news search: up to 10 results with title, address and excerpt, limited to a period if asked, and the first pages read in the same call. |
 | `deepcrawl_map` | The addresses of a site, from its sitemaps and robots.txt, or by following its links when it has no sitemap. |

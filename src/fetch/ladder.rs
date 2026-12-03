@@ -13,7 +13,8 @@ use super::moli::MoliFetcher;
 use super::{Engine, EngineError};
 use crate::extract::{ExtractOptions, Extracted, extract};
 use crate::guard::{AddressPolicy, GuardError, check_host, check_url, parse_url};
-use crate::pdf::{PdfError, PdfReader};
+use crate::office::OfficeReader;
+use crate::pdf::PdfReader;
 use crate::proxy::Proxy;
 
 /// Below this many characters of markdown, a page may be a JavaScript shell: the next engine is asked.
@@ -83,7 +84,7 @@ pub struct Reading {
     /// Why what was read may not be the real content of the page, when there is a doubt.
     /// `None` for a page an engine read in full, or that two engines agree is short.
     pub caveat: Option<String>,
-    /// True for a document read as text, a PDF: there is no HTML of it to give or to filter.
+    /// True for a document read as text, a PDF or an office document: there is no HTML of it to give or to filter.
     pub document: bool,
 }
 
@@ -226,6 +227,7 @@ pub struct Ladder {
     /// Always present outside the tests.
     chrome: Option<ChromeFetcher>,
     pdf: Option<PdfReader>,
+    office: Option<OfficeReader>,
 }
 
 impl Ladder {
@@ -246,6 +248,7 @@ impl Ladder {
             moli: MoliFetcher::embedded(policy, Arc::clone(&gate)),
             chrome: Some(ChromeFetcher::new(policy, gate)),
             pdf: PdfReader::embedded(),
+            office: OfficeReader::embedded(),
         })
     }
 
@@ -258,6 +261,7 @@ impl Ladder {
             moli: None,
             chrome: None,
             pdf: None,
+            office: None,
         })
     }
 
@@ -304,13 +308,18 @@ impl Ladder {
                 Ok(Fetched::Page(page)) => page,
                 // A document, not a page: no browser would read it better.
                 Ok(Fetched::Pdf { bytes, final_url }) => {
-                    return match self.read_pdf(&bytes, final_url).await {
-                        Ok(read) => Ok(read),
-                        Err(error) => Err(ReadError::Unreadable {
-                            url: url.into(),
-                            attempts: format!("{engine}: {error}"),
-                        }),
+                    let read = match &self.pdf {
+                        Some(reader) => reader.read(&bytes).await.map_err(|e| e.to_string()),
+                        None => Err(NO_READER.to_owned()),
                     };
+                    return document_read(read, final_url, &url, *engine);
+                }
+                Ok(Fetched::Office { bytes, final_url }) => {
+                    let read = match &self.office {
+                        Some(reader) => reader.read(&bytes).await.map_err(|e| e.to_string()),
+                        None => Err(NO_READER.to_owned()),
+                    };
+                    return document_read(read, final_url, &url, *engine);
                 }
                 Err(EngineError::Guard(refusal)) => return Err(refusal.into()),
                 Err(error) => {
@@ -452,38 +461,48 @@ impl Ladder {
             },
         }
     }
+}
 
-    /// The text of a PDF as a reading, with a plain HTML copy for callers that keep pages.
-    async fn read_pdf(&self, bytes: &[u8], final_url: Url) -> Result<(Reading, String), PdfError> {
-        let reader = self.pdf.as_ref().ok_or_else(|| {
-            PdfError::Unavailable("this program could not find its own executable".to_owned())
-        })?;
-        let markdown = reader.read(bytes).await?;
-        let title = final_url
-            .path_segments()
-            .and_then(|mut segments| segments.next_back())
-            .unwrap_or_default()
-            .to_owned();
-        let html = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body><pre>{}</pre></body></html>",
-            escape_html(&title),
-            escape_html(&markdown)
-        );
-        let reading = Reading {
-            page_url: final_url,
-            engine: Engine::Http,
-            extracted: Extracted {
-                title,
-                description: String::new(),
-                markdown,
-                links: Vec::new(),
-                images: Vec::new(),
-            },
-            caveat: None,
-            document: true,
-        };
-        Ok((reading, html))
-    }
+/// Why a document is not read when this program could not find its own executable.
+const NO_READER: &str =
+    "the document reader is not available (this program could not find its own executable)";
+
+/// The text of a document as a reading, with a plain HTML copy for callers that keep
+/// pages; or why the document was not read.
+fn document_read(
+    read: Result<String, String>,
+    final_url: Url,
+    asked: &Url,
+    engine: Engine,
+) -> Result<(Reading, String), ReadError> {
+    let markdown = read.map_err(|error| ReadError::Unreadable {
+        url: asked.clone().into(),
+        attempts: format!("{engine}: {error}"),
+    })?;
+    let title = final_url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or_default()
+        .to_owned();
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body><pre>{}</pre></body></html>",
+        escape_html(&title),
+        escape_html(&markdown)
+    );
+    let reading = Reading {
+        page_url: final_url,
+        engine: Engine::Http,
+        extracted: Extracted {
+            title,
+            description: String::new(),
+            markdown,
+            links: Vec::new(),
+            images: Vec::new(),
+        },
+        caveat: None,
+        document: true,
+    };
+    Ok((reading, html))
 }
 
 fn escape_html(text: &str) -> String {

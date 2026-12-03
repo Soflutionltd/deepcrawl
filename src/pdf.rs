@@ -1,17 +1,16 @@
 //! PDF documents, read as text.
 //!
 //! Like a page given to Moli, a PDF is read by a short-lived copy of this executable:
-//! a damaged or hostile file that makes the reader crash, hang or run out of memory
-//! takes that copy down, not the server.
+//! see [`crate::reader`].
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+
+use crate::reader::{self, Refusal};
 
 /// First argument that makes this executable read one PDF from its input instead of serving.
 pub const READER_ARGUMENT: &str = "--pdf-text";
@@ -20,8 +19,6 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
 /// The answer of the reader is not read past this: the text of the pages, as JSON.
 const MAX_ANSWER_BYTES: u64 = 64 * 1024 * 1024;
-/// How much of what the reader says went wrong is kept.
-const KEPT_STDERR: usize = 64 * 1024;
 /// How far into a file its `%PDF-` signature may sit: some servers put a few bytes before it.
 const SIGNATURE_WINDOW: usize = 1024;
 
@@ -119,67 +116,13 @@ impl PdfReader {
     }
 
     async fn run(&self, bytes: &[u8]) -> Result<Vec<String>, PdfError> {
-        let unavailable = |error: std::io::Error| PdfError::Unavailable(error.to_string());
-        let mut reader = Command::new(&self.executable)
-            .arg(READER_ARGUMENT)
-            // The reader needs nothing from the server's environment.
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(unavailable)?;
-        let mut input = reader
-            .stdin
-            .take()
-            .ok_or_else(|| PdfError::Unavailable("the reader has no input".to_owned()))?;
-        let missing = || PdfError::Unavailable("the reader has no output".to_owned());
-        let output = reader.stdout.take().ok_or_else(missing)?;
-        let mut errors = reader.stderr.take().ok_or_else(missing)?;
-        let mut answer = Vec::new();
-        let mut said = Vec::new();
-        // A reader that died early shows in its exit status, not in this write.
-        let sending = async {
-            let sent = input.write_all(bytes).await;
-            drop(input);
-            Ok(sent)
-        };
-        // Never past the limit: a small file can describe a text without end.
-        let reading = async {
-            output
-                .take(MAX_ANSWER_BYTES + 1)
-                .read_to_end(&mut answer)
-                .await
-                .map_err(unavailable)?;
-            if answer.len() as u64 > MAX_ANSWER_BYTES {
-                return Err(PdfError::TooMuchText);
-            }
-            Ok(())
-        };
-        // Read to its end so that the reader never waits on a full pipe; only the start is kept.
-        let listening = async {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match errors.read(&mut chunk).await.map_err(unavailable)? {
-                    0 => return Ok(()),
-                    read if said.len() < KEPT_STDERR => said.extend_from_slice(&chunk[..read]),
-                    _ => {}
-                }
-            }
-        };
-        // The first refusal ends the three: the reader, dropped with this call, is then killed.
-        let (sent, (), ()) = tokio::try_join!(sending, reading, listening)?;
-        let status = reader.wait().await.map_err(unavailable)?;
-        if !status.success() {
-            let said = String::from_utf8_lossy(&said);
-            let reason = said.lines().map(str::trim).find(|line| !line.is_empty());
-            return Err(PdfError::Unreadable(match (reason, sent) {
-                (Some(reason), _) => reason.to_owned(),
-                (None, Err(error)) => error.to_string(),
-                (None, Ok(())) => "the reader stopped without a reason".to_owned(),
-            }));
-        }
+        let answer = reader::ask(&self.executable, READER_ARGUMENT, bytes, MAX_ANSWER_BYTES)
+            .await
+            .map_err(|refusal| match refusal {
+                Refusal::Unavailable(reason) => PdfError::Unavailable(reason),
+                Refusal::Stopped(reason) => PdfError::Unreadable(reason),
+                Refusal::TooMuch => PdfError::TooMuchText,
+            })?;
         let answer: Pages = serde_json::from_slice(&answer)
             .map_err(|error| PdfError::Unreadable(error.to_string()))?;
         Ok(answer.pages)

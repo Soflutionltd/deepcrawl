@@ -3,7 +3,8 @@
 //! One executable, four roles. Started plainly, it is the MCP server. Started with a
 //! command, it runs that command and ends: see [`cli`]. Started by the server with
 //! [`fetch::moli::ENGINE_ARGUMENT`] first, it is the browser engine reading one page;
-//! with [`pdf::READER_ARGUMENT`], it reads one PDF from its input.
+//! with [`pdf::READER_ARGUMENT`] or [`office::READER_ARGUMENT`], it reads one PDF or
+//! one office document from its input.
 
 mod budget;
 mod cache;
@@ -15,8 +16,10 @@ mod fetch;
 mod guard;
 mod init;
 mod mcp;
+mod office;
 mod pdf;
 mod proxy;
+mod reader;
 mod robots;
 mod search;
 mod site;
@@ -37,6 +40,10 @@ fn main() -> ExitCode {
     }
     if arguments.peek().map(|first| first.as_os_str()) == Some(OsStr::new(pdf::READER_ARGUMENT)) {
         return pdf::run_reader();
+    }
+    if arguments.peek().map(|first| first.as_os_str()) == Some(OsStr::new(office::READER_ARGUMENT))
+    {
+        return office::run_reader();
     }
     if arguments.peek().is_some() {
         return cli::run();

@@ -30,10 +30,10 @@ const MAP_PAGE_AGE: Duration = Duration::from_secs(60 * 60);
 /// Tried in this order when robots.txt declares no sitemap.
 const USUAL_SITEMAPS: [&str; 3] = ["/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml"];
 /// Links to these are files, not pages.
-const FILE_EXTENSIONS: [&str; 30] = [
-    "pdf", "jpg", "jpeg", "png", "gif", "svg", "webp", "avif", "ico", "bmp", "css", "js", "mjs",
-    "json", "xml", "rss", "zip", "gz", "tar", "dmg", "exe", "mp4", "webm", "mov", "mp3", "wav",
-    "woff", "woff2", "ttf", "otf",
+const FILE_EXTENSIONS: [&str; 33] = [
+    "pdf", "docx", "xlsx", "pptx", "jpg", "jpeg", "png", "gif", "svg", "webp", "avif", "ico",
+    "bmp", "css", "js", "mjs", "json", "xml", "rss", "zip", "gz", "tar", "dmg", "exe", "mp4",
+    "webm", "mov", "mp3", "wav", "woff", "woff2", "ttf", "otf",
 ];
 /// Every page is stored with all it has, so one cache entry serves any later request.
 const PAGE_OPTIONS: ExtractOptions = ExtractOptions {

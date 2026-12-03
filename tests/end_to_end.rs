@@ -405,3 +405,64 @@ fn init_declares_the_server_in_the_clients_of_the_home_folder() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The copy of the executable that reads office documents, as the server starts it.
+#[test]
+fn the_office_reader_reads_a_word_document_and_refuses_what_is_not_one() {
+    use std::process::Stdio;
+
+    let read = |bytes: &[u8]| {
+        let mut reader = Command::new(SERVER)
+            .arg("--office-text")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the reader starts");
+        reader
+            .stdin
+            .take()
+            .expect("the reader has an input")
+            .write_all(bytes)
+            .expect("the file is sent");
+        reader.wait_with_output().expect("the reader ends")
+    };
+
+    let mut document = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    document
+        .start_file("[Content_Types].xml", options)
+        .expect("the part is started");
+    document
+        .write_all(b"<Types/>")
+        .expect("the part is written");
+    document
+        .start_file("word/document.xml", options)
+        .expect("the part is started");
+    document
+        .write_all(br#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Minutes of the meeting</w:t></w:r></w:p></w:body></w:document>"#)
+        .expect("the part is written");
+    let document = document
+        .finish()
+        .expect("the archive is closed")
+        .into_inner();
+
+    let answer = read(&document);
+    assert!(
+        answer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&answer.stderr)
+    );
+    let text: serde_json::Value =
+        serde_json::from_slice(&answer.stdout).expect("the answer is JSON");
+    assert_eq!(text, json!({ "markdown": "Minutes of the meeting" }));
+
+    let refusal = read(b"<html>not a document</html>");
+    assert!(!refusal.status.success());
+    assert!(refusal.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refusal.stderr)
+            .contains("not a Word, Excel or PowerPoint document")
+    );
+}
