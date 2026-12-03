@@ -57,6 +57,9 @@ struct ScrapeArguments {
     /// Start with the engines that run JavaScript
     #[arg(long)]
     js: bool,
+    /// Whether a browser may read the page: auto, never or always
+    #[arg(long, value_name = "WHEN")]
+    browser: Option<String>,
     /// How many characters of the page are printed
     #[arg(long, value_name = "COUNT")]
     max_chars: Option<usize>,
@@ -90,6 +93,9 @@ struct TrackArguments {
     /// Start with the engines that run JavaScript
     #[arg(long)]
     js: bool,
+    /// Whether a browser may read the page: auto, never or always
+    #[arg(long, value_name = "WHEN")]
+    browser: Option<String>,
     /// How many characters of the page are printed
     #[arg(long, value_name = "COUNT")]
     max_chars: Option<usize>,
@@ -111,6 +117,9 @@ struct CrawlArguments {
     /// Start with the engines that run JavaScript
     #[arg(long)]
     js: bool,
+    /// Whether a browser may read the page: auto, never or always
+    #[arg(long, value_name = "WHEN")]
+    browser: Option<String>,
     /// A page read less than this long ago is taken from the cache
     #[arg(long, value_name = "MINUTES")]
     cache_minutes: Option<u64>,
@@ -161,6 +170,7 @@ impl Command {
                 include_links: asked.no_links.then_some(false),
                 include_images: asked.no_images.then_some(false),
                 js_render: given(asked.js),
+                browser: asked.browser,
                 max_chars: asked.max_chars,
                 offset: asked.offset,
                 track_changes: None,
@@ -174,6 +184,7 @@ impl Command {
                 include_links: asked.no_links.then_some(false),
                 include_images: asked.no_images.then_some(false),
                 js_render: given(asked.js),
+                browser: asked.browser,
                 max_chars: asked.max_chars,
                 offset: None,
             }),
@@ -183,6 +194,7 @@ impl Command {
                 max_chars_per_page: asked.max_chars_per_page,
                 include_images: given(asked.images),
                 js_render: given(asked.js),
+                browser: asked.browser,
                 cache_minutes: asked.cache_minutes,
                 include_paths: listed(asked.include_paths),
                 exclude_paths: listed(asked.exclude_paths),
@@ -309,6 +321,7 @@ mod tests {
         assert_eq!(request.include_links, Some(false));
         assert_eq!(request.include_images, Some(false));
         assert_eq!(request.js_render, Some(true));
+        assert_eq!(request.browser, None);
         assert_eq!(request.max_chars, Some(500));
         assert_eq!(request.offset, Some(20));
         assert_eq!(request.format.as_deref(), Some("html"));
@@ -327,9 +340,12 @@ mod tests {
             "--whole-page",
             "--max-chars",
             "500",
+            "--browser",
+            "never",
         ]) else {
             panic!("track was asked");
         };
+        assert_eq!(request.browser.as_deref(), Some("never"));
         assert_eq!(request.url, "https://example.com/pricing");
         assert_eq!(request.main_content_only, Some(false));
         assert_eq!(request.max_chars, Some(500));

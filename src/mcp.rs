@@ -113,7 +113,7 @@ includeTags keeps only the parts of the page matching its CSS selectors (the pag
 The title and the description stay those of the whole page; the text, the images and the links are those of what was kept. A selection that leaves no text is an error, and so is includeTags matching nothing. \
 format \"html\" returns the cleaned HTML the markdown is made from instead of the markdown, and \"rawHtml\" the page as it was received: ask for them only when the markup itself is needed, they cost several times the characters of markdown. A PDF is read as markdown only.\n\
 deepcrawl_track reads one page as deepcrawl_scrape does, in markdown, and first says what changed since the last reading of that page made with deepcrawl_track: the lines that appeared and the lines that disappeared (a line that only moved is not a change), \
-then keeps this reading as the new reference, on this machine, for as long as it is not replaced. The first tracked reading has nothing to compare with. The article of a page and the whole page (mainContentOnly: false) have each their own reference. It is the one reading tool that is not read-only, because of that reference: use it to watch a price, a status page or a changelog between two conversations.\n\
+then keeps this reading as the new reference, on this machine, for as long as it is not replaced. The first tracked reading has nothing to compare with. The article of a page and the whole page (mainContentOnly: false) have each their own reference. Keep the same browser and jsRender from one tracked reading to the next: two engines may not render a page alike, and the difference would be reported as a change. It is the one reading tool that is not read-only, because of that reference: use it to watch a price, a status page or a changelog between two conversations.\n\
 deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from its sitemaps, robots.txt and the links of the given page. With a sitemap it reads one page; a site that has none is mapped by following its links: besides the page given, up to 20 pages at most two links away are read for their links.\n\
 deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
 Both take includePaths and excludePaths, regular expressions looked for in the path of a page with its query (\"^/docs/\", \"/tag/\", \"page=\\d+\"), and the crawl takes maxDepth, the number of links followed from the first page: \
@@ -128,10 +128,11 @@ In the folder of an earlier clone, pages and stylesheets of the same name are re
 Ask too whether they may copy that site. It stops after 150 seconds; the same call again downloads only what is missing.\n\
 Engines, tried in this order, each only when the one before failed or returned an empty, very short or anti-bot page: \
 http (one request, no JavaScript), moli (headless engine that runs JavaScript), chrome (the Chrome installed on this machine, headless, one page at a time). \
-jsRender: true skips http; use it when a page came back without the part you need, not by default.\n\
+jsRender: true, or browser: \"always\", skips http; use it when a page came back without the part you need, not by default. \
+browser: \"never\" keeps to http: no browser is started, the answer is fast, and a page that needs JavaScript comes back short, with a warning, or as an error. Use it for many plain pages (documentation, articles, feeds) or when a browser must not run.\n\
 A PDF at the address is read as text by the plain request, with a \"## Page n\" section per page; a scanned PDF has no text, and a PDF over 50 MB or one that needs a password is not read: each comes back as an error. \
 A Word (.docx), Excel (.xlsx) or PowerPoint (.pptx) document at the address is read as text too: the headings, lists and tables of a Word document, a \"## Slide n\" section per slide, a table per sheet. One over 50 MB, without text, protected by a password or in the older .doc, .xls or .ppt format comes back as an error. \
-jsRender: true skips the plain request, so a PDF or an office document is then not read as text: leave it off for documents.\n\
+jsRender: true and browser: \"always\" skip the plain request, so a PDF or an office document is then not read as text: leave them off for documents (browser: \"never\" reads them).\n\
 A result with a \"Warning:\" line under its engine is a short page no engine could confirm, often an error page, a consent screen or an empty JavaScript shell: \
 tell the user the page was not really read instead of answering from it.\n\
 At most maxChars characters of markdown come back per call (60000 by default); a longer page ends with the offset to pass to read the rest.\n\
@@ -184,6 +185,10 @@ pub struct ScrapeRequest {
     )]
     pub js_render: Option<bool>,
     #[schemars(
+        description = "Whether a browser may read the page: \"auto\" (default) moves on to an engine that runs JavaScript when the plain request is not enough, \"never\" keeps to the plain request, faster and without starting a browser, \"always\" skips the plain request as jsRender: true does"
+    )]
+    pub browser: Option<String>,
+    #[schemars(
         description = "Maximum number of markdown characters returned (default: 60000). The rest is read with offset"
     )]
     pub max_chars: Option<usize>,
@@ -226,6 +231,10 @@ pub struct TrackRequest {
         description = "Start directly with an engine that runs JavaScript, skipping the plain request (default: false)"
     )]
     pub js_render: Option<bool>,
+    #[schemars(
+        description = "Whether a browser may read the page: \"auto\" (default) moves on to an engine that runs JavaScript when the plain request is not enough, \"never\" keeps to the plain request, faster and without starting a browser, \"always\" skips the plain request as jsRender: true does"
+    )]
+    pub browser: Option<String>,
     #[schemars(
         description = "Maximum number of markdown characters returned (default: 60000). The whole page is compared whatever this is"
     )]
@@ -271,6 +280,10 @@ pub struct CrawlToolRequest {
     )]
     pub js_render: Option<bool>,
     #[schemars(
+        description = "Whether a browser may read the page: \"auto\" (default) moves on to an engine that runs JavaScript when the plain request is not enough, \"never\" keeps to the plain request, faster and without starting a browser, \"always\" skips the plain request as jsRender: true does"
+    )]
+    pub browser: Option<String>,
+    #[schemars(
         description = "Maximum age, in minutes, of a page taken from the disk cache instead of being read again (default: 60, max: 1440, 0: read everything again)"
     )]
     pub cache_minutes: Option<u64>,
@@ -307,6 +320,10 @@ pub struct CloneToolRequest {
         description = "Read each page directly with an engine that runs JavaScript: much slower (default: false)"
     )]
     pub js_render: Option<bool>,
+    #[schemars(
+        description = "Whether a browser may read the page: \"auto\" (default) moves on to an engine that runs JavaScript when the plain request is not enough, \"never\" keeps to the plain request, faster and without starting a browser, \"always\" skips the plain request as jsRender: true does"
+    )]
+    pub browser: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -345,6 +362,10 @@ pub struct ExtractRequest {
         description = "Start directly with an engine that runs JavaScript, skipping the plain request (default: false)"
     )]
     pub js_render: Option<bool>,
+    #[schemars(
+        description = "Whether a browser may read the page: \"auto\" (default) moves on to an engine that runs JavaScript when the plain request is not enough, \"never\" keeps to the plain request, faster and without starting a browser, \"always\" skips the plain request as jsRender: true does"
+    )]
+    pub browser: Option<String>,
 }
 
 /// One action of deepcrawl_interact: exactly one of its kinds is set.
@@ -419,6 +440,10 @@ pub struct BatchRequest {
         description = "Read each page directly with an engine that runs JavaScript: much slower (default: false)"
     )]
     pub js_render: Option<bool>,
+    #[schemars(
+        description = "Whether a browser may read the page: \"auto\" (default) moves on to an engine that runs JavaScript when the plain request is not enough, \"never\" keeps to the plain request, faster and without starting a browser, \"always\" skips the plain request as jsRender: true does"
+    )]
+    pub browser: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -621,6 +646,7 @@ impl Deepcrawl {
             format: None,
             include_tags: None,
             exclude_tags: None,
+            browser: request.browser,
         };
         self.read_page(request, true).await
     }
@@ -633,10 +659,13 @@ impl Deepcrawl {
             include_links: request.include_links.unwrap_or(true),
             include_images: request.include_images.unwrap_or(true),
         };
-        let start = if request.js_render.unwrap_or(false) {
-            Start::Browser
-        } else {
-            Start::Request
+        let start = match start_asked(request.js_render, request.browser.as_deref()) {
+            Ok(start) => start,
+            Err(refusal) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: {refusal}"
+                ))]);
+            }
         };
         let window = Window {
             offset: request.offset.unwrap_or(0),
@@ -744,10 +773,13 @@ impl Deepcrawl {
             }
             None => None,
         };
-        let start = if request.js_render.unwrap_or(false) {
-            Start::Browser
-        } else {
-            Start::Request
+        let start = match start_asked(request.js_render, request.browser.as_deref()) {
+            Ok(start) => start,
+            Err(refusal) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: {refusal}"
+                ))]);
+            }
         };
         match self
             .ladder
@@ -973,10 +1005,13 @@ impl Deepcrawl {
             include_links: false,
             include_images: view.include_images,
         };
-        let start = if request.js_render.unwrap_or(false) {
-            Start::Browser
-        } else {
-            Start::Request
+        let start = match start_asked(request.js_render, request.browser.as_deref()) {
+            Ok(start) => start,
+            Err(refusal) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: {refusal}"
+                ))]);
+            }
         };
         let readings = self.site.read_many(&request.urls, options, start).await;
         let rendered = render_batch(readings, view);
@@ -1030,6 +1065,14 @@ impl Deepcrawl {
             max_pages: request.max_pages.unwrap_or(DEFAULT_CRAWL_PAGES),
         };
         let cache_minutes = request.cache_minutes.unwrap_or(DEFAULT_CACHE_MINUTES);
+        let start = match start_asked(request.js_render, request.browser.as_deref()) {
+            Ok(start) => start,
+            Err(refusal) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: {refusal}"
+                ))]);
+            }
+        };
         let max_cache_minutes = RETENTION.as_secs() / 60;
         let refusal = if !(1..=MAX_CRAWL_PAGES).contains(&view.max_pages) {
             Some(format!("maxPages must be between 1 and {MAX_CRAWL_PAGES}"))
@@ -1061,11 +1104,7 @@ impl Deepcrawl {
             .crawl(CrawlRequest {
                 url: &request.url,
                 max_pages: view.max_pages,
-                start: if request.js_render.unwrap_or(false) {
-                    Start::Browser
-                } else {
-                    Start::Request
-                },
+                start,
                 max_age: Duration::from_secs(cache_minutes * 60),
                 scope: &scope,
             })
@@ -1094,6 +1133,14 @@ impl Deepcrawl {
         Parameters(request): Parameters<CloneToolRequest>,
     ) -> CallToolResult {
         let depth = request.depth.unwrap_or(0);
+        let start = match start_asked(request.js_render, request.browser.as_deref()) {
+            Ok(start) => start,
+            Err(refusal) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: {refusal}"
+                ))]);
+            }
+        };
         let max_pages = request.max_pages.unwrap_or(DEFAULT_CRAWL_PAGES);
         let refusal = if depth > MAX_CLONE_DEPTH {
             Some(format!("depth must be at most {MAX_CLONE_DEPTH}"))
@@ -1124,11 +1171,7 @@ impl Deepcrawl {
                 output: &output,
                 depth,
                 max_pages,
-                start: if request.js_render.unwrap_or(false) {
-                    Start::Browser
-                } else {
-                    Start::Request
-                },
+                start,
             },
         )
         .await;
@@ -1543,6 +1586,33 @@ fn warning_line(reading: &Reading) -> String {
             format!("\n**Warning:** {caveat}. Do not take this for the content of the page.")
         }
         None => String::new(),
+    }
+}
+
+/// Where the ladder starts for a call, from its `jsRender` and `browser` parameters.
+fn start_asked(js_render: Option<bool>, browser: Option<&str>) -> Result<Start, String> {
+    let start = match browser {
+        None | Some("auto") => None,
+        Some("never") => Some(Start::RequestOnly),
+        Some("always") => Some(Start::Browser),
+        Some(other) => {
+            return Err(format!(
+                "browser must be \"auto\", \"never\" or \"always\", got \"{other}\""
+            ));
+        }
+    };
+    match (js_render, start) {
+        (Some(true), Some(Start::RequestOnly)) => Err(
+            "jsRender: true asks for a browser and browser: \"never\" forbids one: keep one of the two"
+                .to_owned(),
+        ),
+        (Some(false), Some(Start::Browser)) => Err(
+            "jsRender: false and browser: \"always\" contradict each other: keep one of the two"
+                .to_owned(),
+        ),
+        (_, Some(start)) => Ok(start),
+        (Some(true), None) => Ok(Start::Browser),
+        (_, None) => Ok(Start::Request),
     }
 }
 
@@ -2275,6 +2345,27 @@ mod tests {
                 "deepcrawl_track"
             ]
         );
+    }
+
+    #[test]
+    fn the_browser_is_left_out_or_asked_for_by_name() {
+        assert_eq!(start_asked(None, None), Ok(Start::Request));
+        assert_eq!(start_asked(Some(false), Some("auto")), Ok(Start::Request));
+        assert_eq!(start_asked(Some(true), None), Ok(Start::Browser));
+        assert_eq!(start_asked(None, Some("always")), Ok(Start::Browser));
+        assert_eq!(start_asked(Some(true), Some("always")), Ok(Start::Browser));
+        assert_eq!(start_asked(None, Some("never")), Ok(Start::RequestOnly));
+        assert_eq!(
+            start_asked(Some(false), Some("never")),
+            Ok(Start::RequestOnly)
+        );
+        // Two parameters that say the opposite are not settled in silence.
+        for (js_render, browser) in [(true, "never"), (false, "always")] {
+            let refusal = start_asked(Some(js_render), Some(browser)).expect_err("a contradiction");
+            assert!(refusal.contains("keep one of the two"), "{refusal}");
+        }
+        let unknown = start_asked(None, Some("sometimes")).expect_err("not a choice");
+        assert!(unknown.contains("\"sometimes\""), "{unknown}");
     }
 
     #[tokio::test]

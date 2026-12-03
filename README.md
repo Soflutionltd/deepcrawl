@@ -61,6 +61,8 @@ Node 18.17 or later is needed to start it; the server itself is the executable n
 
 Every tool describes its parameters to the agent; the server also sends instructions at connection on which tool to use when.
 
+The tools that read pages take `browser`: `"auto"` (the default) moves on to an engine that runs JavaScript when the plain request is not enough, `"never"` keeps to the plain request, faster and without starting a browser, and `"always"` skips the plain request, as `jsRender: true` does.
+
 ## From a terminal
 
 The same executable reads a page or a site without an MCP client, and prints what the tool would return:
@@ -72,7 +74,7 @@ npx -y deepcrawl-mcp@latest crawl https://example.com/docs --max-pages 10 --incl
 npx -y deepcrawl-mcp@latest map https://example.com --max-urls 100
 ```
 
-`scrape`, `track`, `crawl` and `map` take the options of their tools (`--help` lists them), apply the same limits and read the same environment variables. A refusal is written to the error output and ends the command with status 1.
+`scrape`, `track`, `crawl` and `map` take the options of their tools (`--help` lists them; `--browser never` keeps to the plain request, without starting a browser), apply the same limits and read the same environment variables. A refusal is written to the error output and ends the command with status 1.
 
 ## What it will not do
 

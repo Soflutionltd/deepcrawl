@@ -64,6 +64,8 @@ pub enum Start {
     Request,
     /// Straight to the engines that run JavaScript.
     Browser,
+    /// The plain request and nothing after it: no browser is started for the page.
+    RequestOnly,
 }
 
 impl Start {
@@ -71,6 +73,7 @@ impl Start {
         match self {
             Self::Request => &[Engine::Http, Engine::Moli, Engine::Chrome],
             Self::Browser => &[Engine::Moli, Engine::Chrome],
+            Self::RequestOnly => &[Engine::Http],
         }
     }
 }
@@ -158,7 +161,7 @@ fn judge_page(title: &str, markdown: &str) -> Quality {
 }
 
 /// What to tell the reader about a reading no engine confirmed.
-fn caveat(fallback: &Fallback, attempts: &[String]) -> String {
+fn caveat(fallback: &Fallback, attempts: &[String], start: Start) -> String {
     let length = fallback.reading.extracted.markdown.chars().count();
     let what = match fallback.quality {
         Quality::ConsentWall => {
@@ -168,7 +171,10 @@ fn caveat(fallback: &Fallback, attempts: &[String]) -> String {
             "only {length} characters were read, which may be an error page or a page whose content is loaded by JavaScript"
         ),
     };
-    if attempts.is_empty() {
+    if start == Start::RequestOnly {
+        // Nothing else was allowed to try: saying that no engine did better would be false.
+        format!("{what}; no browser was tried, as asked (browser: \"never\")")
+    } else if attempts.is_empty() {
         format!("{what}; no engine read more")
     } else {
         format!(
@@ -366,7 +372,7 @@ impl Ladder {
             // No engine read the page in full and no two agreed on a short one: what was
             // kept is handed over, with the reason not to take it for the page.
             Some(mut fallback) => {
-                fallback.reading.caveat = Some(caveat(&fallback, &attempts));
+                fallback.reading.caveat = Some(caveat(&fallback, &attempts, start));
                 Ok((fallback.reading, fallback.html))
             }
             None => Err(ReadError::Unreadable {
@@ -592,7 +598,8 @@ mod tests {
         assert_eq!(
             caveat(
                 &short,
-                &["moli: HTTP 403".to_owned(), "chrome: no text".to_owned()]
+                &["moli: HTTP 403".to_owned(), "chrome: no text".to_owned()],
+                Start::Request
             ),
             "only 23 characters were read, which may be an error page or a page whose content is loaded by JavaScript; the other engines did not do better (moli: HTTP 403; chrome: no text)"
         );
@@ -602,8 +609,13 @@ mod tests {
             Quality::ConsentWall,
         );
         assert_eq!(
-            caveat(&wall, &[]),
+            caveat(&wall, &[], Start::Browser),
             "this looks like a cookie consent screen shown instead of the page; no engine read more"
+        );
+        // With the browser left out, nothing else tried: the reading does not claim otherwise.
+        assert_eq!(
+            caveat(&short, &[], Start::RequestOnly),
+            "only 23 characters were read, which may be an error page or a page whose content is loaded by JavaScript; no browser was tried, as asked (browser: \"never\")"
         );
     }
 
@@ -717,6 +729,7 @@ mod tests {
             [Engine::Http, Engine::Moli, Engine::Chrome]
         );
         assert_eq!(Start::Browser.rungs(), [Engine::Moli, Engine::Chrome]);
+        assert_eq!(Start::RequestOnly.rungs(), [Engine::Http]);
     }
 
     #[test]
@@ -775,7 +788,7 @@ mod tests {
             "http://localhost:5173/",
             "file:///etc/hosts",
         ] {
-            for start in [Start::Request, Start::Browser] {
+            for start in [Start::Request, Start::Browser, Start::RequestOnly] {
                 let error = ladder
                     .read(refused, options, start)
                     .await

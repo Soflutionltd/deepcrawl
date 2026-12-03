@@ -176,6 +176,7 @@ impl Cache {
         let rung = match start {
             Start::Request => "request",
             Start::Browser => "browser",
+            Start::RequestOnly => "request-only",
         };
         let digest = Sha256::digest(format!("{rung}\n{url}").as_bytes());
         self.directory.join(format!("{}.json", hex::encode(digest)))

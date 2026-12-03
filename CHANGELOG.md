@@ -13,6 +13,8 @@ A preview, published under the npm tag `next`: `npx -y deepcrawl-mcp@next`. `@la
 - `deepcrawl_scrape` reads PDFs and Word, Excel and PowerPoint documents (.docx, .xlsx, .pptx; office documents not yet on npm) as text, keeps or drops parts of a page by CSS selector, and returns HTML on request.
 - `deepcrawl_track` keeps its reading of a page as the reference on disk, so it is a tool of its own and is not announced as read-only, where `deepcrawl_scrape` is.
 - `deepcrawl_crawl` and `deepcrawl_map` obey `robots.txt` for the links they follow, keep to a part of a site with `includePaths`, `excludePaths` and `maxDepth`, and a crawl resumes from a cache on disk.
+- `browser` on the tools that read pages chooses whether a browser may be used: `"auto"` (the default), `"never"` for the plain request alone, faster and without starting a browser, or `"always"`, which is what `jsRender: true` asks.
+- Releases are published to npm by the release workflow itself (trusted publishing): the workflow no longer uses an npm token.
 - `DEEPCRAWL_PROXY` sends every engine through a proxy of yours, on the public internet only.
 - **From a terminal**, without an MCP client: `deepcrawl-mcp scrape`, `track`, `crawl` and `map` print what their tools return, and `deepcrawl-mcp init` declares the server in Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex, keeping a copy of each file as it was before. (Not yet on npm: added after the first build of this beta.)
 
