@@ -23,6 +23,7 @@ What changes for the protections of 1.2.0 ([SECURITY.md](SECURITY.md) describes 
 - A PDF or an office document may weigh 50 MB and a file of a clone 30 MB; a page stays at 10 MiB and a tool call at 100 MiB, with the same two variables.
 - A crawl reads 4 pages at a time, without the random delay of 1.x. The scope of a site tolerates `www` and `http`/`https` on the same port.
 - The cache of a crawl and the references of `trackChanges` are written to disk, under the cache folder of your system.
+- The supervisor installs an update without its install scripts and only uses it once its npm signatures and its provenance are verified, and the provenance names this repository and its release workflow. (Not yet on npm: added after the first build of this beta.)
 - No `.mcpb` bundle yet: the MCP Registry stays on 1.x.
 
 ## 1.2.0 (2026-12-01)

@@ -5,12 +5,15 @@
 // The MCP client (Claude, Cursor...) talks to this small process, which
 // stays connected; the real server runs behind it as a child process. In the background the
 // supervisor asks npm for the latest version and installs it next to the current one, in
-// ~/.soflution/mcp/<package>/<version> (npm checks the package integrity). As soon as no request
+// ~/.soflution/mcp/<package>/<version>, without running any install script. Before it is used,
+// npm verifies its signatures and its provenance, and the provenance must name the repository
+// and the workflow given in update.json (see provenance.cjs). As soon as no request
 // is in flight, it starts the new version, replays the MCP handshake to it, switches over and
 // tells the client the tool list may have changed. If the new version fails to start, the
 // current one keeps running and that version is never picked automatically again on this machine.
 //
-// Network: one GET to registry.npmjs.org at start-up and every 6 hours. Nothing else is sent.
+// Network: one GET to registry.npmjs.org at start-up and every 6 hours; when an update is
+// installed, npm's own requests and one GET per package for its provenance. Nothing else is sent.
 // NO_UPDATE_NOTIFIER=1 or SOFLUTION_AUTO_UPDATE=0: no check, no install, no switch.
 // Modes that are not MCP over stdio (setup, --http, --dashboard...) run the server directly.
 
@@ -19,9 +22,10 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
+const provenance = require('./provenance.cjs');
 
 const ROOT = path.join(__dirname, '..');
-const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'update.json'), 'utf8')); // { package, server, passthrough }
+const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'update.json'), 'utf8')); // { package, server, passthrough, provenance }
 const OWN_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 const OFF = Boolean(process.env.NO_UPDATE_NOTIFIER) || process.env.SOFLUTION_AUTO_UPDATE === '0' || Boolean(process.env.CI);
 const HOME = path.join(os.homedir(), '.soflution', 'mcp', cfg.package);
@@ -363,8 +367,9 @@ function cleanup(keep) {
 
 async function checkForUpdate() {
   let latest;
+  const registry = process.env.SOFLUTION_REGISTRY || 'https://registry.npmjs.org';
   try {
-    const res = await fetch(`${process.env.SOFLUTION_REGISTRY || 'https://registry.npmjs.org'}/${encodeURIComponent(cfg.package)}/latest`, {
+    const res = await fetch(`${registry}/${encodeURIComponent(cfg.package)}/latest`, {
       headers: { accept: 'application/json' },
       signal: AbortSignal.timeout(5000),
     });
@@ -395,7 +400,8 @@ async function checkForUpdate() {
   log(`installing ${latest} in the background`);
   const env = { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH || ''].join(path.delimiter) };
   await new Promise((resolve) => {
-    const child = spawn(npm, ['install', '--prefix', dir, '--omit=dev', '--no-audit', '--no-fund', '--loglevel=error', `${cfg.package}@${latest}`], {
+    // Without install scripts: nothing of the update runs before it is verified.
+    const child = spawn(npm, ['install', '--prefix', dir, '--omit=dev', '--no-audit', '--no-fund', '--ignore-scripts', '--loglevel=error', `${cfg.package}@${latest}`], {
       env,
       stdio: ['ignore', 'ignore', 'ignore'],
       shell: process.platform === 'win32',
@@ -406,13 +412,27 @@ async function checkForUpdate() {
       log(`install failed: ${e.message}`);
       resolve();
     });
-    child.on('exit', (code) => {
-      unlock();
+    child.on('exit', async (code) => {
       if (code !== 0 || !fs.existsSync(serverIn(dir))) {
+        unlock();
         log(`install of ${latest} failed (npm exit ${code}), retried at the next check`);
         fs.rmSync(dir, { recursive: true, force: true });
         return resolve();
       }
+      try {
+        await provenance.verify({ npm, dir, env, pkg: cfg.package, expected: cfg.provenance, registry });
+      } catch (e) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        unlock();
+        if (e instanceof provenance.Untrusted) {
+          log(`${latest} is NOT trusted and will not be used: ${e.message}`);
+          reject(latest);
+        } else {
+          log(`${latest} could not be verified, retried at the next check: ${e.message}`);
+        }
+        return resolve();
+      }
+      unlock();
       const st = readState();
       st.installed = { version: latest, dir };
       st.healthy = false;

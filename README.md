@@ -94,7 +94,7 @@ Environment variables, set where the server is configured:
 
 ## Automatic updates
 
-The MCP client talks to a small supervisor (`bin/supervise.cjs`) that stays connected while the server runs behind it. At start-up and every 6 hours it asks npm for the latest `deepcrawl-mcp`, installs it in the background in `~/.soflution/mcp/deepcrawl-mcp/`, and switches over as soon as no request is in flight. A version that fails to start is rolled back at once and never picked again on that machine. npm checks the integrity of every download, and releases are published from GitHub Actions with provenance.
+The MCP client talks to a small supervisor (`bin/supervise.cjs`) that stays connected while the server runs behind it. At start-up and every 6 hours it asks npm for the latest `deepcrawl-mcp`, installs it in the background in `~/.soflution/mcp/deepcrawl-mcp/`, and switches over as soon as no request is in flight. A version that fails to start is rolled back at once and never picked again on that machine. An update is installed without running its install scripts and is only used once npm has verified its signatures and its provenance, and that provenance names this repository and its release workflow: [SECURITY.md](SECURITY.md) says what this covers.
 
 The only network call of the supervisor is that version check to `registry.npmjs.org`; nothing about your machine or your use is sent. Turn it off with `NO_UPDATE_NOTIFIER=1` (or `SOFLUTION_AUTO_UPDATE=0`).
 

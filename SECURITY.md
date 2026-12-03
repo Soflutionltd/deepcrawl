@@ -48,7 +48,19 @@ The checks are covered by the tests of the repository (`cargo test`), which run 
 
 ## Automatic updates
 
-The supervisor (`bin/supervise.cjs`) installs new versions of `deepcrawl-mcp` from the npm registry and runs them without asking. npm checks each download against the integrity hash listed by the registry. The supervisor does not verify npm provenance or a signature. Whoever can publish `deepcrawl-mcp` on npm can therefore run code on machines that have it installed with updates on.
+The supervisor (`bin/supervise.cjs`) installs new versions of `deepcrawl-mcp` from the npm registry and runs them without asking. Before it uses one, it checks where it comes from (since the version after 2.0.0-beta.1):
+
+- the update is installed with `--ignore-scripts`: nothing of it runs before the checks;
+- `npm audit signatures` must find every installed package signed by the registry and every provenance attestation genuine;
+- the provenance of `deepcrawl-mcp` and of its platform package must be about the very archive that was installed, and name this repository and its release workflow (`bin/update.json`). A package published without provenance, or with a genuine provenance from another repository, is refused and never picked again on that machine.
+
+When the check cannot be made (no network, npm older than 9.5.0), the update is not used and the check is made again later.
+
+What this does not cover:
+
+- **The first start.** `npx -y deepcrawl-mcp@latest` is npm itself fetching the latest version each time the MCP client starts: that download has npm's integrity check only. Pin a version in the start command to decide yourself when it changes.
+- **This repository.** Whoever can run its release workflow publishes with the provenance the supervisor expects.
+- **An update installed by an earlier supervisor**, which made no such check, and is started as it was left.
 
 `SOFLUTION_AUTO_UPDATE=0`, together with a pinned version in the start command (`deepcrawl-mcp@1.2.0` instead of `@latest`), turns this off.
 
