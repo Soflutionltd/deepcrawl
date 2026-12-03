@@ -64,7 +64,7 @@ What this does not cover:
 
 `SOFLUTION_AUTO_UPDATE=0`, together with a pinned version in the start command (`deepcrawl-mcp@1.2.0` instead of `@latest`), turns this off.
 
-Since 2.0 the server is a native executable, one npm package per system (`deepcrawl-mcp-darwin-arm64`, `deepcrawl-mcp-darwin-x64`, `deepcrawl-mcp-linux-x64`), built and published by the same GitHub Actions workflow with provenance.
+Since 2.0 the server is a native executable, one npm package per system (`deepcrawl-mcp-darwin-arm64`, `deepcrawl-mcp-darwin-x64`, `deepcrawl-mcp-linux-x64`), built and published by the same GitHub Actions workflow with provenance. That workflow publishes through npm trusted publishing (OIDC): it uses no npm token.
 
 ## Verifying a release
 
