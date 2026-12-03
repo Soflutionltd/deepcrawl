@@ -363,3 +363,45 @@ fn the_command_line_says_its_version_and_refuses_what_it_does_not_know() {
     assert_eq!(unknown.status.code(), Some(2));
     assert!(unknown.stdout.is_empty());
 }
+
+/// `init` only looks at the home folder it is given: nothing of the machine running
+/// the tests is read or changed.
+#[test]
+fn init_declares_the_server_in_the_clients_of_the_home_folder() {
+    let home = std::env::temp_dir().join(format!("deepcrawl-init-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".cursor")).expect("the folder is created");
+    let init = |arguments: &[&str]| {
+        Command::new(SERVER)
+            .arg("init")
+            .args(arguments)
+            .env("HOME", &home)
+            .env("PATH", "")
+            .output()
+            .expect("the command starts")
+    };
+    let file = home.join(".cursor").join("mcp.json");
+
+    let trial = init(&["--dry-run"]);
+    assert!(trial.status.success());
+    assert!(
+        String::from_utf8_lossy(&trial.stdout).starts_with("Cursor: would be added to "),
+        "{}",
+        String::from_utf8_lossy(&trial.stdout)
+    );
+    assert!(!file.exists());
+
+    let done = init(&[]);
+    assert!(done.status.success());
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("the file is written"))
+            .expect("the file is JSON");
+    assert_eq!(written["mcpServers"]["deepcrawl-mcp"]["command"], "npx");
+
+    // A client that is not installed is an error when it is asked for by name.
+    let missing = init(&["--client", "claude-code"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).starts_with("Claude Code: nothing changed"));
+
+    let _ = std::fs::remove_dir_all(&home);
+}

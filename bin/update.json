@@ -1,5 +1,5 @@
 {
   "package": "deepcrawl-mcp",
   "server": "dist/index.js",
-  "passthrough": ["scrape", "crawl", "map", "help", "--help", "-h", "--version", "-V"]
+  "passthrough": ["init", "scrape", "crawl", "map", "help", "--help", "-h", "--version", "-V"]
 }

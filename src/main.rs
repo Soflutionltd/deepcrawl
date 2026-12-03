@@ -13,6 +13,7 @@ mod data;
 mod extract;
 mod fetch;
 mod guard;
+mod init;
 mod mcp;
 mod pdf;
 mod proxy;

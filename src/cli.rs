@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::init::{self, InitArguments};
 use crate::mcp::{Call, CrawlToolRequest, Deepcrawl, MapRequest, ScrapeRequest};
 use crate::{budget, guard, proxy};
 
@@ -31,6 +32,11 @@ enum Command {
     Crawl(CrawlArguments),
     /// Lists the addresses of a site
     Map(MapArguments),
+    /// Declares this server in the MCP clients of this machine
+    #[command(
+        long_about = "Declares this server in the MCP clients of this machine: Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex.\n\nWhat a configuration file already holds is kept, and the file as it was is copied beside it before it is changed. Claude Code is asked through its own command, claude mcp add."
+    )]
+    Init(InitArguments),
 }
 
 #[derive(Debug, Args)]
@@ -125,8 +131,10 @@ fn listed(values: Vec<String>) -> Option<Vec<String>> {
 }
 
 impl Command {
-    fn into_call(self) -> Call {
-        match self {
+    /// The tool to run, or `init`, which is no tool.
+    fn into_call(self) -> Result<Call, InitArguments> {
+        Ok(match self {
+            Self::Init(arguments) => return Err(arguments),
             Self::Scrape(asked) => Call::Scrape(ScrapeRequest {
                 url: asked.url,
                 main_content_only: asked.whole_page.then_some(false),
@@ -157,14 +165,17 @@ impl Command {
                 include_paths: listed(asked.include_paths),
                 exclude_paths: listed(asked.exclude_paths),
             }),
-        }
+        })
     }
 }
 
 /// Runs the command the program was started with. What cannot be understood ends the
 /// program here, with the usage.
 pub fn run() -> ExitCode {
-    let call = Cli::parse().command.into_call();
+    let call = match Cli::parse().command.into_call() {
+        Ok(call) => call,
+        Err(arguments) => return init::run(arguments),
+    };
     let answer = match answer(call) {
         Ok(answer) => answer,
         Err(error) => {
@@ -214,6 +225,7 @@ mod tests {
             .expect("the arguments are understood")
             .command
             .into_call()
+            .expect("a tool was asked for")
     }
 
     #[test]

@@ -24,7 +24,13 @@ deepcrawl is one native executable. It reads a page with the cheapest engine tha
 
 **Cursor (one click):** the "Install in Cursor" button above.
 
-**Any MCP client:**
+**Every client of your machine, in one command:**
+```bash
+npx -y deepcrawl-mcp@latest init
+```
+It declares deepcrawl in Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex, those it finds. What a configuration file already holds is kept, and the file as it was is copied beside it (`.before-deepcrawl`) before it is changed; Claude Code is asked through its own `claude mcp add`. `--dry-run` says what would change and changes nothing; `--client cursor` keeps to one client.
+
+**By hand, in any MCP client:**
 ```json
 {
   "mcpServers": {
