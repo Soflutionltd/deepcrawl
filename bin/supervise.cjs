@@ -401,7 +401,7 @@ async function checkForUpdate() {
   const env = { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH || ''].join(path.delimiter) };
   await new Promise((resolve) => {
     // Without install scripts: nothing of the update runs before it is verified.
-    const child = spawn(npm, ['install', '--prefix', dir, '--omit=dev', '--no-audit', '--no-fund', '--ignore-scripts', '--loglevel=error', `${cfg.package}@${latest}`], {
+    const child = spawn(provenance.quoted(npm), ['install', '--prefix', provenance.quoted(dir), '--omit=dev', '--no-audit', '--no-fund', '--ignore-scripts', '--loglevel=error', `${cfg.package}@${latest}`], {
       env,
       stdio: ['ignore', 'ignore', 'ignore'],
       shell: process.platform === 'win32',
@@ -413,35 +413,41 @@ async function checkForUpdate() {
       resolve();
     });
     child.on('exit', async (code) => {
-      if (code !== 0 || !fs.existsSync(serverIn(dir))) {
-        unlock();
-        log(`install of ${latest} failed (npm exit ${code}), retried at the next check`);
-        fs.rmSync(dir, { recursive: true, force: true });
-        return resolve();
-      }
+      // Whatever happens below, the lock is given back and the check ends: an error
+      // here must never take the supervisor, and the server behind it, down.
+      const discard = () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} };
       try {
-        await provenance.verify({ npm, dir, env, pkg: cfg.package, expected: cfg.provenance, registry });
-      } catch (e) {
-        fs.rmSync(dir, { recursive: true, force: true });
-        unlock();
-        if (e instanceof provenance.Untrusted) {
-          log(`${latest} is NOT trusted and will not be used: ${e.message}`);
-          reject(latest);
-        } else {
-          log(`${latest} could not be verified, retried at the next check: ${e.message}`);
+        if (code !== 0 || !fs.existsSync(serverIn(dir))) {
+          log(`install of ${latest} failed (npm exit ${code}), retried at the next check`);
+          discard();
+          return;
         }
-        return resolve();
+        try {
+          await provenance.verify({ npm, dir, env, pkg: cfg.package, expected: cfg.provenance, registry });
+        } catch (e) {
+          discard();
+          if (e instanceof provenance.Untrusted) {
+            log(`${latest} is NOT trusted and will not be used: ${e.message}`);
+            reject(latest);
+          } else {
+            log(`${latest} could not be verified, retried at the next check: ${e.message}`);
+          }
+          return;
+        }
+        const st = readState();
+        st.installed = { version: latest, dir };
+        st.healthy = false;
+        st.boots = 0;
+        writeState(st);
+        cleanup([latest, current ? current.version : '']);
+        log(`${latest} installed`);
+        switchWhenIdle({ version: latest, entry: serverIn(dir) });
+      } catch (e) {
+        log(`update to ${latest} abandoned: ${e.message}`);
+      } finally {
+        unlock();
+        resolve();
       }
-      unlock();
-      const st = readState();
-      st.installed = { version: latest, dir };
-      st.healthy = false;
-      st.boots = 0;
-      writeState(st);
-      cleanup([latest, current ? current.version : '']);
-      log(`${latest} installed`);
-      switchWhenIdle({ version: latest, entry: serverIn(dir) });
-      resolve();
     });
   });
 }

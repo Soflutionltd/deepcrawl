@@ -27,15 +27,25 @@ function atLeast(version, min) {
   return true;
 }
 
+// How long npm is given to answer before it is stopped.
+const COMMAND_TIMEOUT_MS = 2 * 60 * 1000;
+
+/** On Windows npm is started through the shell, which splits a path at its spaces unless it is quoted. */
+const quoted = (text) => (process.platform === 'win32' && /\s/.test(text) && !text.startsWith('"') ? `"${text}"` : text);
+
 /** Runs a command and resolves with its exit code and what it wrote out. */
 function run(command, args, options) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'ignore'], shell: process.platform === 'win32', windowsHide: true });
+    const child = spawn(quoted(command), args, { ...options, stdio: ['ignore', 'pipe', 'ignore'], shell: process.platform === 'win32', windowsHide: true });
     let out = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`${path.basename(command)} ${args[0]} gave no answer within ${COMMAND_TIMEOUT_MS / 1000} s`));
+    }, COMMAND_TIMEOUT_MS);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { out += chunk; });
-    child.on('error', reject);
-    child.on('exit', (code) => resolve({ code, out }));
+    child.on('error', (error) => { clearTimeout(timer); reject(error); });
+    child.on('exit', (code) => { clearTimeout(timer); resolve({ code, out }); });
   });
 }
 
@@ -63,7 +73,8 @@ function checkAttestation(pkg, answer, expected) {
   const id = `${pkg.name}@${pkg.version}`;
   if (!pkg.sha512) throw new Untrusted(`${id} has no sha512 integrity in the lock file`);
   const provenance = ((answer && answer.attestations) || []).find((a) => a && a.predicateType === SLSA_PROVENANCE);
-  if (!provenance) throw new Untrusted(`${id} was published without provenance`);
+  // Not for good: right after a release the registry may not serve the attestation yet.
+  if (!provenance) throw new Error(`${id} has no provenance on the registry`);
   let statement;
   try {
     statement = JSON.parse(Buffer.from(provenance.bundle.dsseEnvelope.payload, 'base64').toString('utf8'));
@@ -87,8 +98,10 @@ function checkAttestation(pkg, answer, expected) {
 
 /**
  * Verifies the update npm installed in `dir`. Resolves when it can be trusted. Rejects
- * with Untrusted when it must never be started, with any other error when the check
- * could not be made and is worth another try later.
+ * with Untrusted when what it says is wrong (another repository, another workflow,
+ * another archive, a signature that is not genuine): it must never be started. Rejects
+ * with any other error when something is missing or the check could not be made: the
+ * update is not used either, and the check is worth another try later.
  *
  * options: { npm, dir, env, pkg, expected: { repository, workflow }, registry, fetch }
  */
@@ -109,9 +122,12 @@ async function verify(options) {
   } catch {
     throw new Error(`npm audit signatures gave no report (exit ${audit.code})`);
   }
-  const bad = [...(Array.isArray(report.invalid) ? report.invalid : []), ...(Array.isArray(report.missing) ? report.missing : [])];
-  if (bad.length > 0) {
-    throw new Untrusted(`npm could not verify ${bad.map((p) => `${p.name}@${p.version}`).join(', ')}`);
+  const named = (list) => list.map((p) => `${p.name}@${p.version}`).join(', ');
+  if (Array.isArray(report.invalid) && report.invalid.length > 0) {
+    throw new Untrusted(`npm found a signature or an attestation that is not genuine: ${named(report.invalid)}`);
+  }
+  if (Array.isArray(report.missing) && report.missing.length > 0) {
+    throw new Error(`npm found no registry signature for ${named(report.missing)}`);
   }
   if (audit.code !== 0 || !Array.isArray(report.invalid) || !Array.isArray(report.missing)) {
     throw new Error(`npm audit signatures failed (exit ${audit.code})`);
@@ -123,10 +139,10 @@ async function verify(options) {
       headers: { accept: 'application/json' },
       signal: AbortSignal.timeout(10000),
     });
-    if (res.status === 404) throw new Untrusted(`${one.name}@${one.version} was published without provenance`);
+    if (res.status === 404) throw new Error(`${one.name}@${one.version} has no provenance on the registry`);
     if (!res.ok) throw new Error(`the registry answered ${res.status} for the provenance of ${one.name}`);
     checkAttestation(one, await res.json(), expected);
   }
 }
 
-module.exports = { verify, checkAttestation, installed, isOurs, atLeast, Untrusted, MIN_NPM };
+module.exports = { verify, checkAttestation, installed, isOurs, atLeast, quoted, Untrusted, MIN_NPM };

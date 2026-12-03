@@ -52,9 +52,9 @@ The supervisor (`bin/supervise.cjs`) installs new versions of `deepcrawl-mcp` fr
 
 - the update is installed with `--ignore-scripts`: nothing of it runs before the checks;
 - `npm audit signatures` must find every installed package signed by the registry and every provenance attestation genuine;
-- the provenance of `deepcrawl-mcp` and of its platform package must be about the very archive that was installed, and name this repository and its release workflow (`bin/update.json`). A package published without provenance, or with a genuine provenance from another repository, is refused and never picked again on that machine.
+- the provenance of `deepcrawl-mcp` and of its platform package must be about the very archive that was installed, and name this repository and its release workflow (`bin/update.json`). A package with a genuine provenance from another repository or another workflow, or with a signature that is not genuine, is refused and never picked again on that machine.
 
-When the check cannot be made (no network, npm older than 9.5.0), the update is not used and the check is made again later.
+When something is missing or the check cannot be made (a package without provenance, no network, npm older than 9.5.0), the update is not used either, and the check is made again later.
 
 What this does not cover:
 

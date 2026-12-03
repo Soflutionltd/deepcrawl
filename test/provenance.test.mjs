@@ -46,9 +46,6 @@ test('a package built by our workflow from our repository is trusted', () => {
 test('a package is refused when its provenance is missing or names something else', () => {
   const refused = (answer, pattern, pkg = PACKAGE) =>
     assert.throws(() => checkAttestation(pkg, answer, EXPECTED), (error) => error instanceof Untrusted && pattern.test(error.message));
-  refused({ attestations: [] }, /without provenance/);
-  refused({}, /without provenance/);
-  refused({ attestations: [attested().attestations[0]] }, /without provenance/);
   refused(attested({ repository: 'https://github.com/someone/else' }), /built from https:\/\/github.com\/someone\/else/);
   // The same name under another owner, or a longer name, is another repository.
   refused(attested({ repository: 'https://github.com/example/server-fork' }), /built from/);
@@ -57,6 +54,13 @@ test('a package is refused when its provenance is missing or names something els
   refused(attested({ sha512: 'cd'.repeat(64) }), /another archive/);
   refused(attested(), /no sha512 integrity/, { ...PACKAGE, sha512: null });
   refused({ attestations: [{ predicateType: 'https://slsa.dev/provenance/v1', bundle: { dsseEnvelope: { payload: 'not json' } } }] }, /cannot be read/);
+});
+
+test('a package without provenance is not trusted, and asked about again later', () => {
+  // Not refused for good: the registry may not serve a new attestation at once.
+  for (const answer of [{ attestations: [] }, {}, { attestations: [attested().attestations[0]] }]) {
+    assert.throws(() => checkAttestation(PACKAGE, answer, EXPECTED), (error) => !(error instanceof Untrusted) && /has no provenance/.test(error.message));
+  }
 });
 
 test('our packages are the package and its platform packages', () => {
@@ -137,20 +141,13 @@ test('an update is refused for good when something is wrong with it', { skip: !u
     }
   };
   const packages = { server: {}, 'server-darwin-arm64': {} };
-  // Our package without provenance, as a stolen npm token would publish it.
-  await untrusted({ packages }, { 'server-darwin-arm64': attested() }, /server@1\.2\.3 was published without provenance/);
   // The platform package, which holds the executable, from another repository.
   await untrusted({ packages }, { server: attested(), 'server-darwin-arm64': attested({ repository: 'https://github.com/someone/else' }) }, /server-darwin-arm64@1\.2\.3 was built from/);
   // npm itself found a bad signature or attestation.
   await untrusted(
     { packages, auditExit: 1, report: '{"invalid":[{"name":"server","version":"1.2.3","code":"EATTESTATIONVERIFY"}],"missing":[]}' },
     { server: attested(), 'server-darwin-arm64': attested() },
-    /npm could not verify server@1\.2\.3/,
-  );
-  await untrusted(
-    { packages, auditExit: 1, report: '{"invalid":[],"missing":[{"name":"left-pad","version":"1.3.0"}]}' },
-    { server: attested(), 'server-darwin-arm64': attested() },
-    /npm could not verify left-pad@1\.3\.0/,
+    /not genuine: server@1\.2\.3/,
   );
 });
 
@@ -164,6 +161,11 @@ test('an update is left for a later try when the check could not be made', { ski
     }
   };
   const packages = { server: {} };
+  // Our package without provenance, as a stolen npm token would publish it: never used,
+  // whichever of the two it is that lacks it.
+  await later({ packages: { server: {}, 'server-darwin-arm64': {} } }, { 'server-darwin-arm64': attested() }, /server@1\.2\.3 has no provenance/);
+  await later({ packages: { server: {}, 'server-darwin-arm64': {} } }, { server: attested() }, /server-darwin-arm64@1\.2\.3 has no provenance/);
+  await later({ packages, auditExit: 1, report: '{"invalid":[],"missing":[{"name":"left-pad","version":"1.3.0"}]}' }, { server: attested() }, /no registry signature for left-pad@1\.3\.0/);
   await later({ packages, npmVersion: '8.19.4' }, { server: attested() }, /npm 8\.19\.4 cannot verify provenance/);
   await later({ packages, report: 'npm error something broke', auditExit: 1 }, { server: attested() }, /gave no report/);
   await later({ packages, report: '{"invalid":[],"missing":[]}', auditExit: 1 }, { server: attested() }, /npm audit signatures failed/);
