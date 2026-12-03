@@ -1,0 +1,396 @@
+%PDF-1.7
+%€€€€
+
+1 0 obj
+<<
+  /Type /Pages
+  /Count 1
+  /Kids [13 0 R]
+>>
+endobj
+
+2 0 obj
+<<
+  /Type /Outlines
+>>
+endobj
+
+3 0 obj
+<<
+  /Type /OutputIntent
+  /DestOutputProfile 19 0 R
+  /S /GTS_PDFA1
+  /OutputConditionIdentifier (Custom)
+  /OutputCondition (sRGB)
+  /RegistryName ()
+  /Info (sRGB v4.2)
+>>
+endobj
+
+4 0 obj
+[3 0 R]
+endobj
+
+5 0 obj
+<<
+  /Type /StructTreeRoot
+  /RoleMap <<
+    /Datetime /Span
+    /Terms /Part
+    /Title /P
+    /Strong /Span
+    /Em /Span
+  >>
+  /K [7 0 R]
+  /ParentTree <<
+    /Nums [0 6 0 R]
+  >>
+  /ParentTreeNextKey 1
+>>
+endobj
+
+6 0 obj
+[7 0 R]
+endobj
+
+7 0 obj
+<<
+  /Type /StructElem
+  /S /Document
+  /P 5 0 R
+  /K [0]
+  /Pg 13 0 R
+>>
+endobj
+
+8 0 obj
+[/ICCBased 18 0 R]
+endobj
+
+9 0 obj
+<<
+  /ProcSet [/PDF /Text /ImageC /ImageB]
+  /ColorSpace <<
+    /c0 8 0 R
+  >>
+  /Font <<
+    /f0 10 0 R
+  >>
+>>
+endobj
+
+10 0 obj
+<<
+  /Type /Font
+  /Subtype /Type0
+  /BaseFont /IKTDBX+NotoSans-Regular
+  /Encoding /Identity-H
+  /DescendantFonts [11 0 R]
+  /ToUnicode 15 0 R
+>>
+endobj
+
+11 0 obj
+<<
+  /Type /Font
+  /Subtype /CIDFontType2
+  /BaseFont /IKTDBX+NotoSans-Regular
+  /CIDSystemInfo <<
+    /Registry (Adobe)
+    /Ordering (Identity)
+    /Supplement 0
+  >>
+  /FontDescriptor 12 0 R
+  /DW 0
+  /CIDToGIDMap /Identity
+  /W [0 0 600 1 1 741 2 2 564 3 3 258 4 4 605 5 5 268 6 6 260 7 7 605 8 8 730 9 9 519 10 10 372 11 11 639 12 12 322 13 13 572 14 14 615 15 15 572 16 16 731 17 17 572]
+>>
+endobj
+
+12 0 obj
+<<
+  /Type /FontDescriptor
+  /FontName /IKTDBX+NotoSans-Regular
+  /Flags 131076
+  /FontBBox [0 -129 669 760]
+  /ItalicAngle 0
+  /Ascent 1069
+  /Descent -293
+  /CapHeight 714
+  /StemV 95.4
+  /CIDSet 14 0 R
+  /FontFile2 16 0 R
+>>
+endobj
+
+13 0 obj
+<<
+  /Type /Page
+  /Resources 9 0 R
+  /MediaBox [0 0 595 842]
+  /StructParents 0
+  /Tabs /S
+  /Parent 1 0 R
+  /Contents 17 0 R
+>>
+endobj
+
+14 0 obj
+<<
+  /Length 22
+  /Filter [/ASCIIHexDecode /FlateDecode]
+>>
+stream
+789CFBFFFF000005BE02BF
+endstream
+endobj
+
+15 0 obj
+<<
+  /Length 844
+  /Type /CMap
+  /WMode 0
+>>
+stream
+%!PS-Adobe-3.0 Resource-CMap
+%%DocumentNeededResources: procset CIDInit
+%%IncludeResource: procset CIDInit
+%%BeginResource: CMap Custom
+%%Title: (Custom Adobe Identity 0)
+%%Version: 1
+%%EndComments
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo 3 dict dup begin
+    /Registry (Adobe) def
+    /Ordering (Identity) def
+    /Supplement 0 def
+end def
+/CMapName /Custom def
+/CMapVersion 1 def
+/CMapType 0 def
+/WMode 0 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+17 beginbfchar
+<0001> <0048>
+<0002> <0065>
+<0003> <006C>
+<0004> <006F>
+<0005> <002C>
+<0006> <0020>
+<0007> <0050>
+<0008> <0044>
+<0009> <0046>
+<000A> <002F>
+<000B> <0041>
+<000C> <002D>
+<000D> <0033>
+<000E> <0062>
+<000F> <002B>
+<0010> <0055>
+<0011> <0031>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+%%EndResource
+%%EOF
+endstream
+endobj
+
+16 0 obj
+<<
+  /Length 3314
+  /Filter [/ASCIIHexDecode /FlateDecode]
+>>
+stream
+789C8D557B4C535718FFCE69E94504669116259BEB4329A254E1D2568581288FA2551E
+0A961AA995D682168AB6A8F8645136E7234EDD2B51F7EFFE7233316E4B962C2ED96282
+8F2DCBB22C731AE3A2D94CB6E89619DDE4BADFB9BDF8602EB1877BCFF77DF77BFEBEEF
+1C8811D1381A241D4D88C606D67EBF6DAF1E92E344BA7B5D9150D8FEEBF2AB44FAB720
+73774190793A6D1FF80BE0A776F524B74C6BD047C1DF06EF8DC53B43E336A42788D2E6
+802FE8096DE92317DB057E35784B6FA82712DAFEC67DF083B071F6C51349BAC3DE4602
+A7F0BDAE6F63A4AFCB706008FC3DF01271EA2062F7F930B2938864A3D538CD6AB476B0
+63CA7BCCA59CE7C3236E998789518888EF86DE7822AB1D6A76A35096F9EE8072241060
+BD01B64439CD87956F99135E3D0FEF72C66D944753E0BFD46C3699AC66B35CEAF6980C
+06BBADA0C055E676E7D90C92B5A0804DADED742987797B93DC5834BDC9E3EBAF2E5F5F
+57D5203123ABE4B68A9E06D7CAE0C49C2539C6CA6DEDFE9D35DE666F4D2B326A450527
+F93D644E32B239E9F783D1623B103B8B262376EE68381959A4E58A1C5C6505769B813B
+5E4FD4C7E7BF9668885729EB17B734FB7C2D2D8B58D6D091EA1DED436F566F6B0FC6E3
+C1602C062734FDE12E3A4B494A27F2180C92DDEDF6C867B34A265567BF247574BB76B9
+E7EE2D13B1054A452A4AB96ADDA65C946B075879C8508DCCA61C1874ED58DF1238B3D2
+BB36ECE7C3BDE1F2E87CE5161F5EA2DC5CD0585BA37939012FE3C898AA40189BCD12F2
+0665E127BE3A75EEA7D8FB6DC183AFF687988DC5CE7CC2879B8E6D3A3434F20DA57AC5
+6EABF60219AB495D9F05D821E53CB32957F970E348A3D0CBC06B9DDA7B62CCCED83AE5
+6E1BCB103D871079E0C777F28B980CE4617558253B93197372072090646E6D536EB4AE
+6479CDCCAC5CD76567E9A51C43F3F52B57F8C51199A7A5171567BE5C6EFC01710AE906
+CB67B288E371C9A6C23F6E2C5D2AE217A3533AFE1D15A9554A26730A2F5B81C3651E6D
+94DDF5A86392C32DBAC87E6BAA695B3E6F203867F5CCE2AED9AB5BBB83B575FE957515
+F35A0A67166CF0F6F570BBB7355B9FE1AFAF0CB98DE616F3E4C50B16962F5EF44AD95C
+5B7EC5949961515B2B62CFC6C098C84A3411D165D5B9499D17875D02D0136D0693499B
+98933A9E96D754151ED8DA59D59427E554F9DF6D5D50EDF7D6F32A5BB9D1E6DCBF6FDF
+01A7A586DF53AEAD89EA3BBBD785CF8B0A4B29CED3F932716A986CB29BEC2ED4E39259
+F5B9735EFCB13DF5972ED57F2D3403C86710B0E7104D4B81E0C2094B45C7311BACD816
+1CDA1F58D5115AD1FE60D1E6DAC39BD905A564C5EA6833BB04EB76B8E88475A67A3ACB
+DC6248258747669D6D9C4FC8CFF539BF68607FCE287B7182D95859FE0E893B89B3F337
+EFECFB38F842C55FA4D3FD22BA7DD521B9B5BD7AE4A8B229E376DA42B086D42C90C893
+F4C5CA65A2F193468EFEB327E3B6EAE9C95F0EF75307BF41215E461E069CF92AEC9934
+9DE1D6031DE23FE29128C49294C17173B10554C82BA89847A15B41A5FC3205B0A3229C
+A119B48ABAE9287D80354CB74861D9AC9455B2EDEC23F625FB993D48E54439F03E8906
+90E9D3F9E8553E9B3EC4EC313DCE0375E149D10C5877693487CE568DD6919BF66AB49E
+6CF4B946A7513E5DD3680359E86F8D96A886E56B743A15B10E8D1E47856CD4CF78AA64
+A7343A932AD8EF1A9DC56CBC48A3B3A94CE7A38514A73E54B2117547915F12914A6936
+95908B8A55AA14B485EAA11787468C22E07C242C9DA0AA2189616F79649F50B908F608
+BC6EC23B0CCDA5B04EE2B1D032DC17BDF82A74A2D40FEB10F44AA1331BCB43E588D588
+550F6AD46AD4A6788CD57FBD5AC668B4A95924905D1CDF2D4FC4797EDFDDAADF109E24
+E421D413A11E55673D64715AFBBFF82C51A30A3F0340597C69502DA3F0D98BB7E07BA9
+F3999A352A86025591F7727021D80A8493D09847B3B036ABCB099DC7D19DF01787E62C
+F011E8CED2FCC6413DDBBA674CECC71E1290F5A35E81DE7258A790A853F5932AEAA2FA
+24BC0834228FB08A61EF04DFAB4E4118927ED061B51702C52E557719AAF7616F54A3F6
+3EE5D9F7948799908CED6409F22C5167F071664FC77DDCB94D78BAD5BEAED13AB419BC
+C823D5D73ACC71B34A27818DE5114E090DA904BC8A13D2A7CEB753CD22863D0E6914DF
+1BE1C13706DDE7B3A1D1BBEEE171CCE6B37EB8A1712F79A1DF422FE0ECCAE4A0E9904E
+A50964A65A9CE339E2BFFFA7ECE1D029FD41FA170658ED30
+endstream
+endobj
+
+17 0 obj
+<<
+  /Length 307
+>>
+stream
+/Span <<
+  /MCID 0
+>> BDC
+q
+1 0 0 -1 0 842 cm
+/c0 cs
+0 scn
+BT
+0 Tr
+/f0 20 Tf
+1 0 0 -1 0 100 Tm
+[(\000\001\000\002\000\003\000\003\000\004\000\005\000\006\000\007\000\b\000\t\000\n\000\013\000\f\000\r\000\016\000\006\000\017\000\006\000\007\000\b\000\t\000\n\000\020) 10 (\000\013\000\f\000\021)] TJ
+ET
+Q
+EMC
+endstream
+endobj
+
+18 0 obj
+<<
+  /Length 539
+  /N 1
+  /Range [0 1]
+  /Filter [/ASCIIHexDecode /FlateDecode]
+>>
+stream
+789C7D8F414B02511485CF349516568B5C1A0C11AD0AA27E4084906DDAA84153ABD71B
+6DA499617A6F42EA5744FFA016B66D17E4A696ED04C1956EC4AD1B053722CF3BEA4641
+EFE370BEC5B98F7301CD76B82B970DC0F502914A9F99D7E68D116942471C6BD8C40EE3
+D2BFCC9C6741235951F24038989A5E0D5AE8D5439B7956F9E72E5A2E7D6DFDBF14BEEF
+4BED3F2C9E152B2739F92F698FFB22206F91768B814FAC4589E3DC66167182F8E0219B
+4E125F101BAEF3C427FF840D6239EF2A431EEE24209182C0F39CCCEA2893A477048437
+CFDE22F327C7E3ADD829D56C28D5DD0722AFC0E04DA9FEBB52830F40AF53F5479F0936
+CAEAA4A57C01E87C021B26B05D01D66F87D81E49EC
+endstream
+endobj
+
+19 0 obj
+<<
+  /Length 649
+  /N 3
+  /Range [0 1 0 1 0 1]
+  /Filter [/ASCIIHexDecode /FlateDecode]
+>>
+stream
+789C7D90BD4BC35014C54FAC5A95AA831D1C1482162705D1C549A1957612A11FD2D629
+79E98790C4981729CEDAC1497110477511C4B98E76F00F100407511037D70A3A6889F7
+3542AAA0F772B93F0EF7C2E100D293CE0CDE290386E9D8C94454CEE6F272F0190184D1
+8B018C2A8C5B4BA9781A545CA970E6D83A7ED4DB1D24B16FA7CA8AA96DBD5CADE4E7A5
+DAF67835137F5F3EC7FFD5A71538A3FD49136196ED00924C3C56712CC18BC461565634
+E22CF1A44D068977845EF2F848B0EAF185603B9D8C11D789E5521BAB6D6CE89BECDB83
+701F2A989914ED1E9A1170249140F48F9BEED64D8C7A1A1079FDCE81176767BCAFD002
+D0F5E8BAAF1340701F681EB8EEC789EB364F81C00350DFF0FFD78F81B906E97BBEA61E
+0297BBC0F0BDAF45E86EB00AD4AE2DC5565A5280A6A3B80634CE80FE1C307443D1AE7E
+01E3E25FB1
+endstream
+endobj
+
+20 0 obj
+<<
+  /Title (a nice title)
+  /ModDate (D:20010101000000Z)
+  /CreationDate (D:20010101000000Z)
+>>
+endobj
+
+21 0 obj
+<<
+  /Length 4628
+  /Type /Metadata
+  /Subtype /XML
+>>
+stream
+<?xpacket begin="ï»¿" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="xmp-writer"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"  xmlns:xmp="http://ns.adobe.com/xap/1.0/"  xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#"  xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"  xmlns:xmpTPg="http://ns.adobe.com/xap/1.0/t/pg/"  xmlns:pdf="http://ns.adobe.com/pdf/1.3/"  xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"  xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/"  xmlns:pdfaExtension="http://www.aiim.org/pdfa/ns/extension/"  xmlns:pdfaSchema="http://www.aiim.org/pdfa/ns/schema#"  xmlns:pdfaProperty="http://www.aiim.org/pdfa/ns/property#" ><dc:title><rdf:Alt><rdf:li xml:lang="x-default">a nice title</rdf:li></rdf:Alt></dc:title><dc:language><rdf:Bag><rdf:li>en</rdf:li></rdf:Bag></dc:language><xmp:ModifyDate>2001-01-01T00:00:00Z</xmp:ModifyDate><xmp:CreateDate>2001-01-01T00:00:00Z</xmp:CreateDate><xmpMM:History><rdf:Seq><rdf:li rdf:parseType="Resource"><stEvt:action>saved</stEvt:action><stEvt:when>2001-01-01T00:00:00Z</stEvt:when><stEvt:instanceID>hqppcNjeyXGr6Aob7muBaA==_source</stEvt:instanceID></rdf:li><rdf:li rdf:parseType="Resource"><stEvt:action>converted</stEvt:action><stEvt:when>2001-01-01T00:00:00Z</stEvt:when><stEvt:instanceID>hqppcNjeyXGr6Aob7muBaA==_source</stEvt:instanceID></rdf:li></rdf:Seq></xmpMM:History><pdfaExtension:schemas><rdf:Bag><rdf:li rdf:parseType="Resource"><pdfaSchema:schema>XMP Media Management schema</pdfaSchema:schema><pdfaSchema:namespaceURI>http://ns.adobe.com/xap/1.0/mm/</pdfaSchema:namespaceURI><pdfaSchema:prefix>xmpMM</pdfaSchema:prefix><pdfaSchema:property><rdf:Seq><rdf:li rdf:parseType="Resource"><pdfaProperty:category>internal</pdfaProperty:category><pdfaProperty:description>UUID based identifier for specific incarnation of a document</pdfaProperty:description><pdfaProperty:name>InstanceID</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType></rdf:li></rdf:Seq></pdfaSchema:property></rdf:li><rdf:li rdf:parseType="Resource"><pdfaSchema:schema>Adobe PDF schema</pdfaSchema:schema><pdfaSchema:namespaceURI>http://ns.adobe.com/pdf/1.3/</pdfaSchema:namespaceURI><pdfaSchema:prefix>pdf</pdfaSchema:prefix><pdfaSchema:property><rdf:Seq><rdf:li rdf:parseType="Resource"><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>Keywords associated with the document</pdfaProperty:description><pdfaProperty:name>Keywords</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType></rdf:li><rdf:li rdf:parseType="Resource"><pdfaProperty:category>internal</pdfaProperty:category><pdfaProperty:description>Version of the PDF specification to which the document conforms</pdfaProperty:description><pdfaProperty:name>PDFVersion</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType></rdf:li><rdf:li rdf:parseType="Resource"><pdfaProperty:category>internal</pdfaProperty:category><pdfaProperty:description>Name of the application that created the PDF document</pdfaProperty:description><pdfaProperty:name>Producer</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType></rdf:li><rdf:li rdf:parseType="Resource"><pdfaProperty:category>internal</pdfaProperty:category><pdfaProperty:description>Whether the document has been trapped</pdfaProperty:description><pdfaProperty:name>Trapped</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType></rdf:li></rdf:Seq></pdfaSchema:property></rdf:li><rdf:li rdf:parseType="Resource"><pdfaSchema:schema>PDF/UA Identification schema</pdfaSchema:schema><pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI><pdfaSchema:prefix>pdfuaid</pdfaSchema:prefix><pdfaSchema:property><rdf:Seq><rdf:li rdf:parseType="Resource"><pdfaProperty:category>internal</pdfaProperty:category><pdfaProperty:description>Part Number of ISO 14289 (PDF/UA)</pdfaProperty:description><pdfaProperty:name>part</pdfaProperty:name><pdfaProperty:valueType>Integer</pdfaProperty:valueType></rdf:li></rdf:Seq></pdfaSchema:property></rdf:li></rdf:Bag></pdfaExtension:schemas><pdfaid:part>3</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance><pdfuaid:part>1</pdfuaid:part><xmpTPg:NPages>1</xmpTPg:NPages><dc:format>application/pdf</dc:format><xmpMM:InstanceID>hqppcNjeyXGr6Aob7muBaA==</xmpMM:InstanceID><xmpMM:DocumentID>hqppcNjeyXGr6Aob7muBaA==</xmpMM:DocumentID><xmpMM:RenditionClass>proof</xmpMM:RenditionClass><pdf:PDFVersion>1.7</pdf:PDFVersion></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="r"?>
+endstream
+endobj
+
+22 0 obj
+<<
+  /Type /Catalog
+  /Pages 1 0 R
+  /Metadata 21 0 R
+  /OutputIntents 4 0 R
+  /Lang (en)
+  /StructTreeRoot 5 0 R
+  /MarkInfo <<
+    /Marked true
+    /Suspects false
+  >>
+  /ViewerPreferences <<
+    /DisplayDocTitle true
+  >>
+  /Outlines 2 0 R
+>>
+endobj
+
+xref
+0 23
+0000000000 65535 f
+0000000016 00000 n
+0000000081 00000 n
+0000000121 00000 n
+0000000312 00000 n
+0000000336 00000 n
+0000000562 00000 n
+0000000586 00000 n
+0000000676 00000 n
+0000000711 00000 n
+0000000840 00000 n
+0000001004 00000 n
+0000001418 00000 n
+0000001663 00000 n
+0000001810 00000 n
+0000001927 00000 n
+0000002851 00000 n
+0000006262 00000 n
+0000006624 00000 n
+0000007281 00000 n
+0000008056 00000 n
+0000008170 00000 n
+0000012888 00000 n
+trailer
+<<
+  /Size 23
+  /Root 22 0 R
+  /Info 20 0 R
+  /ID [(hqppcNjeyXGr6Aob7muBaA==) (hqppcNjeyXGr6Aob7muBaA==)]
+>>
+startxref
+13152
+%%EOF

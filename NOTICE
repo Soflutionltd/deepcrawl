@@ -11,3 +11,7 @@ A copy of the Apache License is available at https://www.apache.org/licenses/LIC
 Moli itself builds on the V8 JavaScript engine, Servo's Stylo, and other open source
 components; their licenses are listed in the Moli repository, under `licenses/` and
 `license-metadata.json`.
+
+The source of Moli and of the repositories it is built from is kept in this repository, under
+`third_party/`, each folder with the license files of its repository. `third_party/README.md`
+lists where each folder comes from, at which commit, and under which license.

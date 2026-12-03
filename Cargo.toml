@@ -23,8 +23,9 @@ hex = "0.4.3"
 html-to-markdown-rs = "3.24.0"
 pdf-extract = "0.12.1"
 percent-encoding = "2"
-# The Moli browser engine, compiled in. It is not published on crates.io: pinned to the commit of its v1.1.28 release.
-moli = { git = "https://github.com/lexmount/moli", rev = "95948200df1bfa269c2f60a7c570bef1b8b247ab" }
+# The Moli browser engine, compiled in. It is not published on crates.io: its source, at the
+# commit of its v1.1.28 release, is kept in third_party with the repositories it needs.
+moli = { path = "third_party/moli/moli" }
 quick-xml = "0.41.0"
 regex = "1"
 rmcp = { version = "3.12.0", features = ["transport-io"] }
@@ -57,36 +58,117 @@ debug = false
 strip = true
 
 # Moli builds against modified copies of these crates. Cargo only applies patches declared by
-# the package being built, so its table is repeated here, at the revisions of Moli v1.1.28.
+# the package being built, so its table is repeated here, pointing at the copies in third_party
+# (third_party/README.md says where each comes from and at which commit).
 [patch.crates-io]
-glifo = { git = "https://github.com/ldm0/vello", rev = "1f3376b102ca9a0950221f3df09316c4ef1299ba" }
-vello_common = { git = "https://github.com/ldm0/vello", rev = "1f3376b102ca9a0950221f3df09316c4ef1299ba" }
-openssl-sys = { git = "https://github.com/lexmount/rust-openssl", rev = "4497b245b09660f838dd00750616929b4cfe52ba" }
-parley = { git = "https://github.com/lexmount/parley", rev = "b456e278105eccf378fdbdb5cd1bcbffdc430c58" }
-fontique = { git = "https://github.com/lexmount/parley", rev = "b456e278105eccf378fdbdb5cd1bcbffdc430c58" }
-subsetter = { git = "https://github.com/lexmount/subsetter", rev = "8d3815245835af309559c3b4a872d6a0a54913a9" }
-url = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
-idna = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
-# Not in Moli's table: the patched url brings its own copies of these two, and reqwest, which
-# Moli does not use, needs url and serde_urlencoded to agree on them.
-form_urlencoded = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
-percent-encoding = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
-xml5ever = { git = "https://github.com/lexmount/html5ever", rev = "4574311c63e79bba7d4ddb98cb0562d8dad499ee" }
-curl = { git = "https://github.com/lexmount/curl-rust", rev = "0392e12475d8d1160d4cae07c172cac02797cc25" }
-curl-sys = { git = "https://github.com/lexmount/curl-rust", rev = "0392e12475d8d1160d4cae07c172cac02797cc25" }
-cookie = { git = "https://github.com/ldm0/cookie-rs", branch = "priority" }
-v8 = { git = "https://github.com/lexmount/moli", rev = "95948200df1bfa269c2f60a7c570bef1b8b247ab" }
-deno_v8 = { git = "https://github.com/lexmount/moli", rev = "95948200df1bfa269c2f60a7c570bef1b8b247ab" }
-selectors = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
-servo_arc = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
-stylo = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
-stylo_atoms = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
-stylo_dom = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
-stylo_static_prefs = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
-stylo_traits = { git = "https://github.com/lexmount/stylo", rev = "3a089a7b24ee4135660d69c91dc08b8c95ad8d68" }
-svgtypes = { git = "https://github.com/lexmount/svgtypes", rev = "520374d714d69f8e2dc93c81a9d6be559ecde3ff" }
-usvg = { git = "https://github.com/lexmount/resvg", rev = "a137793a5749c27862b724eef60c4734526b14a0" }
-taffy = { git = "https://github.com/ldm0/taffy", rev = "0a337871fa44db7d48571b06668f92737eefa8c2" }
+glifo = { path = "third_party/vello/glifo" }
+vello_common = { path = "third_party/vello/sparse_strips/vello_common" }
+openssl-sys = { path = "third_party/rust-openssl/openssl-sys" }
+parley = { path = "third_party/parley/parley" }
+fontique = { path = "third_party/parley/fontique" }
+subsetter = { path = "third_party/subsetter" }
+url = { path = "third_party/rust-url/url" }
+idna = { path = "third_party/rust-url/idna" }
+form_urlencoded = { path = "third_party/rust-url/form_urlencoded" }
+percent-encoding = { path = "third_party/rust-url/percent_encoding" }
+xml5ever = { path = "third_party/html5ever/xml5ever" }
+curl = { path = "third_party/curl-rust" }
+curl-sys = { path = "third_party/curl-rust/curl-sys" }
+cookie = { path = "third_party/cookie-rs" }
+v8 = { path = "third_party/moli/vendor/v8-152.2.0" }
+deno_v8 = { path = "third_party/moli/vendor/deno_v8-0.3.0" }
+selectors = { path = "third_party/stylo/selectors" }
+servo_arc = { path = "third_party/stylo/servo_arc" }
+stylo = { path = "third_party/stylo/style" }
+stylo_atoms = { path = "third_party/stylo/stylo_atoms" }
+stylo_dom = { path = "third_party/stylo/stylo_dom" }
+stylo_static_prefs = { path = "third_party/stylo/stylo_static_prefs" }
+stylo_traits = { path = "third_party/stylo/style_traits" }
+svgtypes = { path = "third_party/svgtypes" }
+usvg = { path = "third_party/resvg/crates/usvg" }
+taffy = { path = "third_party/taffy" }
+
+# What Moli and those copies ask from a Git repository is taken from third_party as well.
+
+[patch."https://github.com/DioxusLabs/blitz"]
+stylo_taffy = { path = "third_party/blitz/packages/stylo_taffy" }
+
+[patch."https://github.com/ldm0/anyrender"]
+anyrender = { path = "third_party/anyrender/crates/anyrender" }
+anyrender_svg = { path = "third_party/anyrender/crates/anyrender_svg" }
+anyrender_vello_cpu = { path = "third_party/anyrender/crates/anyrender_vello_cpu" }
+
+[patch."https://github.com/ldm0/cookie-rs"]
+cookie = { path = "third_party/cookie-rs" }
+
+[patch."https://github.com/ldm0/taffy"]
+taffy = { path = "third_party/taffy" }
+
+[patch."https://github.com/ldm0/vello"]
+glifo = { path = "third_party/vello/glifo" }
+vello_common = { path = "third_party/vello/sparse_strips/vello_common" }
+
+[patch."https://github.com/ldm0/wasm_dep_analyzer"]
+wasm_dep_analyzer = { path = "third_party/wasm_dep_analyzer" }
+
+[patch."https://github.com/lexmount/curl-rust"]
+curl = { path = "third_party/curl-rust" }
+curl-sys = { path = "third_party/curl-rust/curl-sys" }
+
+[patch."https://github.com/lexmount/html5ever"]
+xml5ever = { path = "third_party/html5ever/xml5ever" }
+
+[patch."https://github.com/lexmount/krilla"]
+krilla = { path = "third_party/krilla/crates/krilla" }
+
+[patch."https://github.com/lexmount/libjpeg-turbo-rs"]
+libjpeg-turbo-rs = { path = "third_party/libjpeg-turbo-rs" }
+
+[patch."https://github.com/lexmount/parley"]
+fontique = { path = "third_party/parley/fontique" }
+parlance = { path = "third_party/parley/parlance" }
+parley = { path = "third_party/parley/parley" }
+parley_data = { path = "third_party/parley/parley_data" }
+parley_emoji = { path = "third_party/parley/parley_emoji" }
+parley_engine = { path = "third_party/parley/parley_engine" }
+
+[patch."https://github.com/lexmount/resvg"]
+usvg = { path = "third_party/resvg/crates/usvg" }
+
+[patch."https://github.com/lexmount/rust-openssl"]
+openssl-sys = { path = "third_party/rust-openssl/openssl-sys" }
+
+[patch."https://github.com/lexmount/rust-url"]
+form_urlencoded = { path = "third_party/rust-url/form_urlencoded" }
+idna = { path = "third_party/rust-url/idna" }
+percent-encoding = { path = "third_party/rust-url/percent_encoding" }
+url = { path = "third_party/rust-url/url" }
+
+[patch."https://github.com/lexmount/stylo"]
+selectors = { path = "third_party/stylo/selectors" }
+servo_arc = { path = "third_party/stylo/servo_arc" }
+stylo = { path = "third_party/stylo/style" }
+stylo_atoms = { path = "third_party/stylo/stylo_atoms" }
+stylo_derive = { path = "third_party/stylo/style_derive" }
+stylo_dom = { path = "third_party/stylo/stylo_dom" }
+stylo_malloc_size_of = { path = "third_party/stylo/malloc_size_of" }
+stylo_static_prefs = { path = "third_party/stylo/stylo_static_prefs" }
+stylo_traits = { path = "third_party/stylo/style_traits" }
+to_shmem = { path = "third_party/stylo/to_shmem" }
+to_shmem_derive = { path = "third_party/stylo/to_shmem_derive" }
+
+[patch."https://github.com/lexmount/subsetter"]
+subsetter = { path = "third_party/subsetter" }
+
+[patch."https://github.com/lexmount/svgtypes"]
+svgtypes = { path = "third_party/svgtypes" }
+
+[patch."https://github.com/lexmount/v_escape"]
+v_escape-base = { path = "third_party/v_escape/base" }
+v_xmlescape = { path = "third_party/v_escape/v_xmlescape" }
+
+[patch."https://github.com/typst/pdf-writer"]
+pdf-writer = { path = "third_party/pdf-writer" }
 
 [patch."https://github.com/DioxusLabs/taffy"]
-taffy = { git = "https://github.com/ldm0/taffy", rev = "0a337871fa44db7d48571b06668f92737eefa8c2" }
+taffy = { path = "third_party/taffy" }

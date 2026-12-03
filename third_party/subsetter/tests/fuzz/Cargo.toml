@@ -1,0 +1,14 @@
+[package]
+name = "fuzz"
+version = { workspace = true }
+edition = { workspace = true }
+publish = false
+
+[dependencies]
+subsetter = { path = "../.." }
+rand = "0.9.0"
+rand_distr = "0.5.1"
+rayon = "1.10.0"
+skrifa = "0.44.0"
+ttf-parser = "0.25.1"
+walkdir = "2.5.0"

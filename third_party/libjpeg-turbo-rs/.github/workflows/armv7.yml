@@ -1,0 +1,138 @@
+# ARMv7-A (32-bit ARM) correctness gate — issue #424, P4-78 criterion (5).
+#
+# Kept in its own workflow file rather than folded into cross-arch.yml
+# because it was landed through the GitHub web editor: pushing under
+# .github/workflows/ requires a token with the `workflow` OAuth scope.
+name: ARMv7 (32-bit ARM)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  # 32-bit ARM (ARMv7-A, hard-float) — issue #424, tracked as P4-78.
+  #
+  # This is the one mainstream platform where C libjpeg-turbo is fully
+  # NEON-accelerated (`simd/CMakeLists.txt:352-359` compiles the same 13
+  # shared `simd/arm/*-neon.c` kernels for CPU_TYPE=arm as for arm64) and
+  # we are 100% scalar: `src/simd/mod.rs` registers backends for
+  # aarch64/x86_64/wasm32 only, because `core::arch::arm`'s NEON
+  # intrinsics are still behind the unstable `stdarch_arm_neon_intrinsics`
+  # feature.
+  #
+  # So this leg is deliberately a CORRECTNESS gate, not a performance one
+  # — qemu-arm wall times are not hardware-representative, and unlike the
+  # RISC-V harness in `experiments/riscv64_scalar_2026-07-27.md` the two
+  # sides would not even pay a symmetric emulation tax here (C's NEON
+  # kernels would be emulated, our scalar ones would not).
+  #
+  # What it adds over the existing legs. 32-bit *pointer width* is already
+  # executed by `wasm.yml`'s `cargo test --target wasm32-wasip1` under
+  # wasmtime (and scalar dispatch with it, since simd128 is off by default
+  # there) — so that is NOT this job's novelty. What is new is a 32-bit
+  # hardware ISA: native ARM codegen, the armhf ABI, and real
+  # unaligned-access semantics rather than a VM's. 32-bit is also where
+  # C's `JLONG` (`long`, `jpegint.h:62`) is 32-bit — the wrap contract our
+  # IDCT `wrapping_*` ports match (P4-19, P4-74).
+  #
+  # `-C overflow-checks=on` is part of the gate and is set by no other
+  # leg: at half width a size/stride computation that wraps is a bug and
+  # should fail loudly, while the kernels that are *meant* to wrap say so
+  # with `wrapping_*` / `core::num::Wrapping`, which these checks do not
+  # touch.
+  test-linux-armv7-scalar-emulated:
+    name: Test (linux-armv7 scalar, emulated)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      RUSTFLAGS: "-C overflow-checks=on"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+      - uses: Swatinem/rust-cache@v2
+      # The armhf gcc is the linker for the Rust target, and is also
+      # required by `criterion -> alloca`, whose cc-rs build script looks
+      # for exactly `arm-linux-gnueabihf-gcc`. We ship no C code
+      # ourselves, so nothing in the crate under test needs it.
+      - name: Install armhf cross toolchain + qemu-user
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user
+          qemu-arm --version
+      # `simd_dispatch` is no longer a `tests/` target: it moved into the
+      # crate as `src/simd/simd_dispatch_tests.rs` so the SIMD modules could
+      # become private (P4-135 criterion 2, #474). It runs as part of `--lib`,
+      # which this job already builds and executes under qemu, so the coverage
+      # is unchanged -- naming it here now fails with "no test target named".
+      - name: Build lib + dispatch tests for armv7
+        run: |
+          cargo test --locked --release --target armv7-unknown-linux-gnueabihf --no-run \
+            --lib --test no_std_dispatch
+        timeout-minutes: 20
+      # Scoped to C-tool-free targets on purpose: the byte-exact
+      # cross-checks shell out to native x86_64 djpeg/cjpeg, and the
+      # scalar path they would exercise is already gated natively by
+      # `no_std_dispatch` (scalar output == host dispatch output) plus the
+      # JSIMD_FORCENONE legs. Here the point is that the same kernels run
+      # correctly when pointers and lengths are 32 bits wide.
+      - name: Run under qemu-arm (ARMv7-A)
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --target armv7-unknown-linux-gnueabihf --no-run \
+            --message-format=json \
+            --lib --test no_std_dispatch \
+            | jq -r 'select(.executable != null) | .executable' \
+            | while read -r binary; do
+                echo "=== $binary ==="
+                qemu-arm -L /usr/arm-linux-gnueabihf "$binary"
+              done
+        timeout-minutes: 30
+      # The C-ABI crate on a real 32-bit target (P4-139 criterion 5, #478).
+      # Until the encode ABI-assertion block gained its pointer-width gate
+      # this crate did not even COMPILE on ILP32, so none of its span
+      # arithmetic had ever run at half pointer width.
+      #
+      # What this leg newly executes, stated exactly. In
+      # capi_span_overflow_guards, 65500 x 65573 is 4,295,031,500 and so
+      # exceeds u32::MAX: on ILP32 the classic guard refuses at
+      # `checked_samples_per_row`'s usize-overflow arm, which no 64-bit leg
+      # can reach because there the product fits and only the JDIMENSION
+      # bound fires. The rest is the crate's ordinary span arithmetic run
+      # at 32 bits under the `-C overflow-checks=on` above, which turns a
+      # wrap into a loud failure instead of a silent one.
+      #
+      # What it does NOT execute: capi_layout_adoption's
+      # `source_span_bounds` module is cfg(target_pointer_width = "64"), so
+      # 3 of that suite's 10 tests compile out here. That is by design —
+      # the TJ3 source-span guards' isize::MAX arm is 64-bit-reachable, and
+      # on ILP32 the same call is refused one step earlier by the usize
+      # wrap, which proves a different arm. The other 7 run.
+      #
+      # Selected by name because a blanket capi test build would drag in
+      # suites that compile C against a real libjpeg install; neither suite
+      # named here links an oracle at all.
+      - name: Run C-ABI crate under qemu-arm (P4-139, 32-bit spans)
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --target armv7-unknown-linux-gnueabihf --no-run \
+            --message-format=json \
+            -p libjpeg-turbo-rs-capi --lib \
+            --test capi_layout_adoption --test capi_span_overflow_guards \
+            | jq -r 'select(.executable != null) | .executable' \
+            | while read -r binary; do
+                echo "=== $binary ==="
+                qemu-arm -L /usr/arm-linux-gnueabihf "$binary"
+              done
+        timeout-minutes: 30

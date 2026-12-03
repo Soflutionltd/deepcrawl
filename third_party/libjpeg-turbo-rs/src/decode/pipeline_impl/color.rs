@@ -1,0 +1,1596 @@
+use super::{Decoder, Image};
+use crate::common::error::{DecodeWarning, JpegError, Result};
+use crate::common::try_alloc::{
+    try_clone_opt, try_clone_opt_string, try_clone_saved_markers, try_reserved_vec,
+    try_zeroed_bytes,
+};
+use crate::common::types::{ColorSpace, DctMethod, FrameHeader, PixelFormat};
+use crate::decode::{idct_extended, idct_scaled};
+use alloc::{borrow::Cow, format, string::String, vec::Vec};
+
+/// Generic nearest-neighbor upsampling for arbitrary h/v factor combinations.
+///
+/// Handles non-standard sampling factors like 3x2, 3x1, 1x3, 4x2 that lack
+/// dedicated optimized paths. Each input sample is replicated h_factor times
+/// horizontally and v_factor times vertically.
+pub(crate) fn upsample_generic_nearest(
+    input: &[u8],
+    in_width: usize,
+    in_height: usize,
+    output: &mut [u8],
+    out_stride: usize,
+    h_factor: usize,
+    v_factor: usize,
+) {
+    for y in 0..in_height {
+        let in_row: &[u8] = &input[y * in_width..y * in_width + in_width];
+        // Build one upsampled row (horizontal replication)
+        let out_y_base: usize = y * v_factor;
+        let first_out_row: usize = out_y_base * out_stride;
+        for (x, &val) in in_row.iter().enumerate() {
+            let out_x: usize = x * h_factor;
+            for dx in 0..h_factor {
+                output[first_out_row + out_x + dx] = val;
+            }
+        }
+        // Replicate the row vertically
+        for dy in 1..v_factor {
+            let src_start: usize = first_out_row;
+            let dst_start: usize = (out_y_base + dy) * out_stride;
+            let copy_len: usize = in_width * h_factor;
+            output.copy_within(src_start..src_start + copy_len, dst_start);
+        }
+    }
+}
+
+/// Dispatch fancy_h2v2_row to NEON, AVX2, SSE2, or scalar based on CPU
+/// features.
+#[inline]
+pub(super) fn fancy_h2v2_row_dispatch(
+    cur: &[u8],
+    neighbor: &[u8],
+    output: &mut [u8],
+    in_width: usize,
+) {
+    // The row-at-a-time 4:2:0 output paths (the fused upsample + color
+    // convert in `output.rs`, and the strided one) come through here, so
+    // without this arm aarch64 ran them on the scalar filter (P4-285).
+    #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+    {
+        return crate::simd::aarch64::upsample::neon_fancy_h2v2_row(
+            cur, neighbor, output, in_width,
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    {
+        if crate::cpu_has!("avx2") {
+            return crate::simd::x86_64::avx2_upsample::avx2_fancy_h2v2_row(
+                cur, neighbor, output, in_width,
+            );
+        }
+        if crate::cpu_has!("sse2") {
+            return crate::simd::x86_64::upsample::sse2_fancy_h2v2_row(
+                cur, neighbor, output, in_width,
+            );
+        }
+    }
+
+    #[allow(unreachable_code)]
+    crate::decode::upsample::fancy_h2v2_row(cur, neighbor, output, in_width);
+}
+
+/// Run `fancy_h2v2_row_dispatch` (NEON, AVX2, SSE2, or scalar) on each row of a strided plane.
+#[inline]
+pub(super) fn fancy_h2v2_strided_dispatch(
+    input: &[u8],
+    in_width: usize,
+    in_stride: usize,
+    in_height: usize,
+    output: &mut [u8],
+    out_width: usize,
+) {
+    for y in 0..in_height {
+        let cur_row: &[u8] = &input[y * in_stride..y * in_stride + in_width];
+        let above: &[u8] = if y > 0 {
+            &input[(y - 1) * in_stride..(y - 1) * in_stride + in_width]
+        } else {
+            cur_row
+        };
+        let below: &[u8] = if y + 1 < in_height {
+            &input[(y + 1) * in_stride..(y + 1) * in_stride + in_width]
+        } else {
+            cur_row
+        };
+
+        for (v, neighbor) in [(0, above), (1, below)] {
+            let out_y: usize = y * 2 + v;
+            let out_row: &mut [u8] = &mut output[out_y * out_width..];
+            fancy_h2v2_row_dispatch(cur_row, neighbor, out_row, in_width);
+        }
+    }
+}
+
+/// libjpeg's 2:1 fancy filters on an input two samples wide, where only the
+/// first- and last-column cases of `h2v1_fancy_upsample` /
+/// `h2v2_fancy_upsample` run (`jdsample.c`). Only a crop reaches them: at a
+/// component's own width of two samples `jinit_upsampler` picks the box
+/// filter, and the shared row kernels encode that choice, but a
+/// `jpeg_crop_scanline` that narrows a wider component to two samples keeps
+/// the fancy filter unless it re-initialises the upsampler (P4-244). `vertical_factor` is 1 (h2v1) or 2 (h2v2,
+/// whose top and bottom rows take themselves as the outer neighbour, as
+/// libjpeg's replicated context rows do).
+fn fancy_upsample_two_columns(
+    input: &[u8],
+    in_height: usize,
+    vertical_factor: usize,
+    output: &mut [u8],
+    out_stride: usize,
+) {
+    for y in 0..in_height {
+        let cur: &[u8] = &input[y * 2..y * 2 + 2];
+        if vertical_factor == 1 {
+            let (left, right) = (u16::from(cur[0]), u16::from(cur[1]));
+            output[y * out_stride..y * out_stride + 4].copy_from_slice(&[
+                cur[0],
+                ((left * 3 + right + 2) >> 2) as u8,
+                ((right * 3 + left + 1) >> 2) as u8,
+                cur[1],
+            ]);
+            continue;
+        }
+        let above: &[u8] = if y > 0 {
+            &input[(y - 1) * 2..y * 2]
+        } else {
+            cur
+        };
+        let below: &[u8] = if y + 1 < in_height {
+            &input[(y + 1) * 2..(y + 2) * 2]
+        } else {
+            cur
+        };
+        for (v, neighbor) in [(0, above), (1, below)] {
+            let left: i32 = i32::from(cur[0]) * 3 + i32::from(neighbor[0]);
+            let right: i32 = i32::from(cur[1]) * 3 + i32::from(neighbor[1]);
+            let out_y: usize = y * 2 + v;
+            output[out_y * out_stride..out_y * out_stride + 4].copy_from_slice(&[
+                ((left * 4 + 8) >> 4) as u8,
+                ((left * 3 + right + 7) >> 4) as u8,
+                ((right * 3 + left + 8) >> 4) as u8,
+                ((right * 4 + 7) >> 4) as u8,
+            ]);
+        }
+    }
+}
+
+/// The output columns a decode emits: `width` columns starting at `x`, out of
+/// `uncropped_width`. `x` lies on an iMCU column boundary, as
+/// `jpeg_crop_scanline` aligns it; an uncropped decode is `x = 0` with
+/// `width == uncropped_width` and `reinit_upsampler == false`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UpsampleWindow {
+    pub(super) x: usize,
+    pub(super) width: usize,
+    pub(super) uncropped_width: usize,
+    /// The crop re-initialised libjpeg's upsampler, so every component picks
+    /// box or fancy from its cropped width rather than its uncropped one —
+    /// see [`Decoder::crop_reinitialises_upsampler`].
+    pub(super) reinit_upsampler: bool,
+}
+
+impl<'a> Decoder<'a> {
+    /// Select the IDCT function based on the configured DCT method.
+    #[inline(always)]
+    pub(super) fn idct_fn(&self) -> fn(&[i16; 64], &[u16; 64], &mut [u8; 64]) {
+        match self.dct_method {
+            DctMethod::IsFast => self.routines.idct_ifast,
+            DctMethod::Float => self.routines.idct_float,
+            DctMethod::IsLow => self.routines.idct_islow,
+        }
+    }
+
+    /// IDCT one block into `plane`, its top-left sample at `offset`, rows
+    /// `stride` apart, dispatching on `block_size` (the scaled IDCT sizes
+    /// 1..=16) and, for 8x8, on `self.dct_method`: ISLOW stores straight into
+    /// the plane through `simd::idct_islow_8x8_strided` where the build has a
+    /// strided kernel; 1x1 is a single direct store; every other case goes
+    /// through a stack block and a checked row copy.
+    ///
+    /// Every kernel writes `block_size` rows of `block_size` samples, which
+    /// span `(block_size - 1) * stride + block_size` bytes from `offset`.
+    /// That span is checked per block (8x8 ISLOW blocks are checked again
+    /// inside `simd::idct_islow_8x8_strided`, which guards its own raw
+    /// store), so the decode loops need no `unsafe` and a block that does
+    /// not fit is an error rather than a write outside the plane. Its cost
+    /// on x86_64 is tracked in P4-275.
+    #[inline(always)]
+    pub(super) fn idct_block_into(
+        &self,
+        coeffs: &[i16; 64],
+        quant: &[u16; 64],
+        plane: &mut [u8],
+        offset: usize,
+        stride: usize,
+        block_size: usize,
+    ) -> Result<()> {
+        let n: usize = block_size;
+        let span: Option<usize> = n
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(stride))
+            .and_then(|bytes| bytes.checked_add(n));
+        let dst: Option<&mut [u8]> = match span {
+            Some(span) if (1..=16).contains(&n) && stride >= n => offset
+                .checked_add(span)
+                .and_then(|end| plane.get_mut(offset..end)),
+            _ => None,
+        };
+        let Some(dst) = dst else {
+            return Err(JpegError::CorruptData(String::from(
+                "IDCT block does not fit its component plane",
+            )));
+        };
+        if n == 8 {
+            if matches!(self.dct_method, DctMethod::IsLow)
+                && crate::simd::idct_islow_8x8_strided(coeffs, quant, dst, stride)
+            {
+                return Ok(());
+            }
+            // IFAST, Float, or no strided kernel (wasm32, a non-SIMD build):
+            // still the common size there, so kept inline.
+            let mut block: [u8; 64] = [0u8; 64];
+            (self.idct_fn())(coeffs, quant, &mut block);
+            copy_block_rows::<8>(dst, stride, &block);
+            return Ok(());
+        }
+        // libjpeg's standard reduced scales (1/2, 1/4, 1/8) are the ones
+        // scaled decodes most often use; their blocks are a few samples, so
+        // the call and the size dispatch of the out-of-line path are a
+        // visible share of each block's work (P4-275). Kept inline here; the
+        // other scales (3/8, 5/8, 3/4, 7/8, and above 1) still pay the call.
+        match n {
+            4 => {
+                let mut block: [u8; 16] = [0u8; 16];
+                idct_scaled::idct_4x4(coeffs, quant, &mut block);
+                copy_block_rows::<4>(dst, stride, &block);
+                Ok(())
+            }
+            2 => {
+                let mut block: [u8; 4] = [0u8; 4];
+                idct_scaled::idct_2x2(coeffs, quant, &mut block);
+                copy_block_rows::<2>(dst, stride, &block);
+                Ok(())
+            }
+            1 => {
+                dst[0] = idct_scaled::idct_1x1(coeffs, quant);
+                Ok(())
+            }
+            _ => self.idct_block_through_stack(coeffs, quant, dst, stride, n),
+        }
+    }
+
+    /// Every block size other than 8, 4, 2 and 1 (the less common scaled
+    /// decodes; `idct_block_into` handles those four): the kernel's safe
+    /// fixed-size form writes a stack block,
+    /// copied out row by row through `dst` (which already holds the block's
+    /// span), as the former raw-pointer `idct_{N}x{N}_strided` wrappers did
+    /// internally. Each arm's block is exactly `n * n` samples, so a small
+    /// IDCT does not zero-fill more stack than it writes.
+    ///
+    /// Kept out of line so the twelve-arm match is not inlined into each of
+    /// the decode loops that call `idct_block_into`.
+    #[inline(never)]
+    fn idct_block_through_stack(
+        &self,
+        coeffs: &[i16; 64],
+        quant: &[u16; 64],
+        dst: &mut [u8],
+        stride: usize,
+        n: usize,
+    ) -> Result<()> {
+        macro_rules! via_block {
+            ($n:literal, |$out:ident| $write:expr) => {{
+                let mut $out: [u8; $n * $n] = [0u8; $n * $n];
+                $write;
+                copy_block_rows::<$n>(dst, stride, &$out);
+            }};
+        }
+        match n {
+            16 => via_block!(16, |out| idct_extended::idct_16x16(coeffs, quant, &mut out)),
+            15 => via_block!(15, |out| idct_extended::idct_15x15(coeffs, quant, &mut out)),
+            14 => via_block!(14, |out| idct_extended::idct_14x14(coeffs, quant, &mut out)),
+            13 => via_block!(13, |out| idct_extended::idct_13x13(coeffs, quant, &mut out)),
+            12 => via_block!(12, |out| idct_extended::idct_12x12(coeffs, quant, &mut out)),
+            11 => via_block!(11, |out| idct_extended::idct_11x11(coeffs, quant, &mut out)),
+            10 => via_block!(10, |out| idct_extended::idct_10x10(coeffs, quant, &mut out)),
+            9 => via_block!(9, |out| idct_extended::idct_9x9(coeffs, quant, &mut out)),
+            7 => via_block!(7, |out| idct_extended::idct_7x7(coeffs, quant, &mut out)),
+            6 => via_block!(6, |out| idct_extended::idct_6x6(coeffs, quant, &mut out)),
+            5 => via_block!(5, |out| idct_extended::idct_5x5(coeffs, quant, &mut out)),
+            3 => via_block!(3, |out| idct_extended::idct_3x3(coeffs, quant, &mut out)),
+            // `idct_block_into` handles 8, 4, 2 and 1 and refuses sizes
+            // outside 1..=16 before calling, so this arm is unreachable.
+            _ => {
+                return Err(JpegError::CorruptData(format!(
+                    "IDCT block size {n} has no kernel"
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute per-component IDCT block size for scaled decode.
+    ///
+    /// Matches C libjpeg-turbo's `jpeg_calc_output_dimensions` (jdmaster.c):
+    /// chroma components get a larger IDCT to absorb subsampling factors,
+    /// eliminating spatial upsampling. For example, 4:2:0 at 1/2 scale uses
+    /// 4x4 IDCT for Y but 8x8 IDCT for Cb/Cr, so all planes end up the same
+    /// pixel dimensions — no upsample needed.
+    pub(super) fn compute_comp_block_size(
+        min_block_size: usize,
+        max_h: usize,
+        max_v: usize,
+        h_samp: usize,
+        v_samp: usize,
+    ) -> usize {
+        let mut ssize: usize = min_block_size;
+        while ssize < 8
+            && (max_h * min_block_size).is_multiple_of(h_samp * ssize * 2)
+            && (max_v * min_block_size).is_multiple_of(v_samp * ssize * 2)
+        {
+            ssize *= 2;
+        }
+        ssize
+    }
+
+    /// Compute per-component block sizes for all components in a frame.
+    /// Returns a fixed-size array (frame components are capped at 4 by
+    /// `read_sof`); only the first `components.len()` entries are
+    /// meaningful. Fixed-size to keep small-image decode allocation-free
+    /// here (issue #351).
+    pub(super) fn compute_all_comp_block_sizes(
+        min_block_size: usize,
+        max_h: usize,
+        max_v: usize,
+        frame: &FrameHeader,
+    ) -> [usize; 4] {
+        let mut sizes = [min_block_size; 4];
+        for (size, comp) in sizes.iter_mut().zip(frame.components.iter()) {
+            *size = Self::compute_comp_block_size(
+                min_block_size,
+                max_h,
+                max_v,
+                comp.horizontal_sampling as usize,
+                comp.vertical_sampling as usize,
+            );
+        }
+        sizes
+    }
+
+    #[inline(always)]
+    pub(super) fn ycbcr_to_rgb_row(
+        &self,
+        y: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        out: &mut [u8],
+        width: usize,
+    ) {
+        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+        {
+            return crate::simd::aarch64::color::neon_ycbcr_to_rgb_row(y, cb, cr, out, width);
+        }
+
+        #[allow(unreachable_code)]
+        (self.routines.ycbcr_to_rgb_row)(y, cb, cr, out, width)
+    }
+
+    #[inline(always)]
+    pub(super) fn ycbcr_to_rgba_row(
+        &self,
+        y: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        out: &mut [u8],
+        width: usize,
+    ) {
+        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+        {
+            return crate::simd::aarch64::color::neon_ycbcr_to_rgba_row(y, cb, cr, out, width);
+        }
+
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        {
+            if crate::cpu_has!("avx2") {
+                return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_rgba_row(
+                    y, cb, cr, out, width,
+                );
+            }
+        }
+
+        #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
+        {
+            return crate::simd::wasm32::color::wasm_ycbcr_to_rgba_row(y, cb, cr, out, width);
+        }
+
+        #[allow(unreachable_code)]
+        crate::decode::color::ycbcr_to_rgba_row(y, cb, cr, out, width)
+    }
+
+    #[inline(always)]
+    pub(super) fn ycbcr_to_bgr_row(
+        &self,
+        y: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        out: &mut [u8],
+        width: usize,
+    ) {
+        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+        {
+            return crate::simd::aarch64::color::neon_ycbcr_to_bgr_row(y, cb, cr, out, width);
+        }
+
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        {
+            if crate::cpu_has!("avx2") {
+                return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_bgr_row(
+                    y, cb, cr, out, width,
+                );
+            }
+        }
+
+        #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
+        {
+            return crate::simd::wasm32::color::wasm_ycbcr_to_bgr_row(y, cb, cr, out, width);
+        }
+
+        #[allow(unreachable_code)]
+        crate::decode::color::ycbcr_to_bgr_row(y, cb, cr, out, width)
+    }
+
+    #[inline(always)]
+    pub(super) fn ycbcr_to_bgra_row(
+        &self,
+        y: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        out: &mut [u8],
+        width: usize,
+    ) {
+        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+        {
+            return crate::simd::aarch64::color::neon_ycbcr_to_bgra_row(y, cb, cr, out, width);
+        }
+
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        {
+            if crate::cpu_has!("avx2") {
+                return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_bgra_row(
+                    y, cb, cr, out, width,
+                );
+            }
+        }
+
+        #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
+        {
+            return crate::simd::wasm32::color::wasm_ycbcr_to_bgra_row(y, cb, cr, out, width);
+        }
+
+        #[allow(unreachable_code)]
+        crate::decode::color::ycbcr_to_bgra_row(y, cb, cr, out, width)
+    }
+
+    /// Dispatch color conversion for one row based on the target pixel format.
+    /// `row_index` is the output row number, used for ordered dithering in RGB565 mode.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn color_convert_row(
+        &self,
+        format: PixelFormat,
+        y: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        out: &mut [u8],
+        width: usize,
+        row_index: usize,
+    ) {
+        match format {
+            PixelFormat::Rgb => self.ycbcr_to_rgb_row(y, cb, cr, out, width),
+            PixelFormat::Rgba => self.ycbcr_to_rgba_row(y, cb, cr, out, width),
+            PixelFormat::Bgr => self.ycbcr_to_bgr_row(y, cb, cr, out, width),
+            PixelFormat::Bgra => self.ycbcr_to_bgra_row(y, cb, cr, out, width),
+            #[allow(unreachable_code)]
+            PixelFormat::Rgbx => {
+                #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+                {
+                    return crate::simd::aarch64::color::neon_ycbcr_to_rgbx_row(
+                        y, cb, cr, out, width,
+                    );
+                }
+
+                #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+                {
+                    if crate::cpu_has!("avx2") {
+                        return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_rgbx_row(
+                            y, cb, cr, out, width,
+                        );
+                    }
+                }
+                crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 0, 1, 2, 3)
+            }
+            #[allow(unreachable_code)]
+            PixelFormat::Bgrx => {
+                #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+                {
+                    return crate::simd::aarch64::color::neon_ycbcr_to_bgrx_row(
+                        y, cb, cr, out, width,
+                    );
+                }
+
+                #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+                {
+                    if crate::cpu_has!("avx2") {
+                        return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_bgrx_row(
+                            y, cb, cr, out, width,
+                        );
+                    }
+                }
+                crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 2, 1, 0, 3)
+            }
+            #[allow(unreachable_code)]
+            PixelFormat::Xrgb => {
+                #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+                {
+                    return crate::simd::aarch64::color::neon_ycbcr_to_xrgb_row(
+                        y, cb, cr, out, width,
+                    );
+                }
+
+                #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+                {
+                    if crate::cpu_has!("avx2") {
+                        return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_xrgb_row(
+                            y, cb, cr, out, width,
+                        );
+                    }
+                }
+                crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 1, 2, 3, 0)
+            }
+            #[allow(unreachable_code)]
+            PixelFormat::Xbgr => {
+                #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+                {
+                    return crate::simd::aarch64::color::neon_ycbcr_to_xbgr_row(
+                        y, cb, cr, out, width,
+                    );
+                }
+
+                #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+                {
+                    if crate::cpu_has!("avx2") {
+                        return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_xbgr_row(
+                            y, cb, cr, out, width,
+                        );
+                    }
+                }
+                crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 3, 2, 1, 0)
+            }
+            #[allow(unreachable_code)]
+            PixelFormat::Argb => {
+                #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+                {
+                    return crate::simd::aarch64::color::neon_ycbcr_to_argb_row(
+                        y, cb, cr, out, width,
+                    );
+                }
+
+                #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+                {
+                    if crate::cpu_has!("avx2") {
+                        return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_argb_row(
+                            y, cb, cr, out, width,
+                        );
+                    }
+                }
+                crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 1, 2, 3, 0)
+            }
+            #[allow(unreachable_code)]
+            PixelFormat::Abgr => {
+                #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+                {
+                    return crate::simd::aarch64::color::neon_ycbcr_to_abgr_row(
+                        y, cb, cr, out, width,
+                    );
+                }
+
+                #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+                {
+                    if crate::cpu_has!("avx2") {
+                        return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_abgr_row(
+                            y, cb, cr, out, width,
+                        );
+                    }
+                }
+                crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 3, 2, 1, 0)
+            }
+            PixelFormat::Rgb565 => {
+                if self.dither_565 {
+                    crate::decode::color::ycbcr_to_rgb565_dithered_row(
+                        y, cb, cr, out, width, row_index,
+                    )
+                } else {
+                    crate::decode::color::ycbcr_to_rgb565_row(y, cb, cr, out, width)
+                }
+            }
+            PixelFormat::Grayscale | PixelFormat::Cmyk => {
+                unreachable!("grayscale/cmyk handled separately")
+            }
+        }
+    }
+
+    /// Merged H2V1 upsample + color convert dispatch.
+    #[inline(always)]
+    pub(super) fn merged_h2v1(
+        y_row: &[u8],
+        cb_row: &[u8],
+        cr_row: &[u8],
+        rgb_out: &mut [u8],
+        width: usize,
+    ) {
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        {
+            if crate::cpu_has!("avx2") {
+                crate::simd::x86_64::avx2_merged::avx2_merged_h2v1_ycbcr_to_rgb(
+                    y_row, cb_row, cr_row, rgb_out, width,
+                );
+                return;
+            }
+        }
+
+        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+        {
+            crate::simd::aarch64::merged::neon_merged_h2v1_ycbcr_to_rgb(
+                y_row, cb_row, cr_row, rgb_out, width,
+            );
+            return;
+        }
+
+        #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
+        {
+            return crate::simd::wasm32::merged::wasm_merged_h2v1_ycbcr_to_rgb(
+                y_row, cb_row, cr_row, rgb_out, width,
+            );
+        }
+
+        #[allow(unreachable_code)]
+        crate::decode::merged_upsample::merged_h2v1_ycbcr_to_rgb(
+            y_row, cb_row, cr_row, rgb_out, width,
+        );
+    }
+
+    /// Merged H2V2 upsample + color convert dispatch.
+    #[inline(always)]
+    pub(super) fn merged_h2v2(
+        y_row0: &[u8],
+        y_row1: &[u8],
+        cb_row: &[u8],
+        cr_row: &[u8],
+        rgb_out0: &mut [u8],
+        rgb_out1: &mut [u8],
+        width: usize,
+    ) {
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        {
+            if crate::cpu_has!("avx2") {
+                crate::simd::x86_64::avx2_merged::avx2_merged_h2v2_ycbcr_to_rgb(
+                    y_row0, y_row1, cb_row, cr_row, rgb_out0, rgb_out1, width,
+                );
+                return;
+            }
+        }
+
+        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+        {
+            crate::simd::aarch64::merged::neon_merged_h2v2_ycbcr_to_rgb(
+                y_row0, y_row1, cb_row, cr_row, rgb_out0, rgb_out1, width,
+            );
+            return;
+        }
+
+        #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
+        {
+            return crate::simd::wasm32::merged::wasm_merged_h2v2_ycbcr_to_rgb(
+                y_row0, y_row1, cb_row, cr_row, rgb_out0, rgb_out1, width,
+            );
+        }
+
+        #[allow(unreachable_code)]
+        crate::decode::merged_upsample::merged_h2v2_ycbcr_to_rgb(
+            y_row0, y_row1, cb_row, cr_row, rgb_out0, rgb_out1, width,
+        );
+    }
+
+    #[inline(always)]
+    pub(super) fn fancy_upsample_h2v1(&self, input: &[u8], in_width: usize, output: &mut [u8]) {
+        // For in_width <= 2, C's merged path uses box filter (no interpolation).
+        // NEON/SIMD paths may not handle this edge case correctly, so use scalar.
+        if in_width <= 2 {
+            crate::decode::upsample::fancy_h2v1(input, in_width, output, 0);
+            return;
+        }
+
+        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+        {
+            return crate::simd::aarch64::upsample::neon_fancy_upsample_h2v1(
+                input, in_width, output,
+            );
+        }
+
+        #[allow(unreachable_code)]
+        (self.routines.fancy_upsample_h2v1)(input, in_width, output)
+    }
+
+    /// Fancy h2v2 upsample. On aarch64 this uses a dedicated helper that
+    /// fuses the two vertical blends into one pass before the h2v1 stage.
+    pub(super) fn fancy_h2v2(
+        &self,
+        input: &[u8],
+        in_width: usize,
+        in_height: usize,
+        output: &mut [u8],
+        out_width: usize,
+    ) {
+        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+        {
+            crate::simd::aarch64::upsample::neon_fancy_upsample_h2v2(
+                input, in_width, in_height, output, out_width,
+            )
+        }
+
+        #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
+        {
+            return crate::simd::wasm32::upsample::wasm_fancy_upsample_h2v2(
+                input, in_width, in_height, output, out_width,
+            );
+        }
+
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+        {
+            if crate::cpu_has!("avx2") {
+                return crate::simd::x86_64::avx2_upsample::avx2_fancy_upsample_h2v2(
+                    input, in_width, in_height, output, out_width,
+                );
+            }
+            if crate::cpu_has!("sse2") {
+                return crate::simd::x86_64::upsample::sse2_fancy_upsample_h2v2(
+                    input, in_width, in_height, output, out_width,
+                );
+            }
+        }
+
+        // Fused H2V2: vertical + horizontal in one pass using >> 4 arithmetic.
+        // Matches C libjpeg-turbo h2v2_fancy_upsample exactly, avoiding
+        // double-rounding from the previous two-pass approach.
+        #[allow(unreachable_code)]
+        {
+            crate::decode::upsample::fancy_h2v2(
+                input,
+                in_width,
+                in_height,
+                output,
+                out_width,
+                in_height * 2,
+            );
+        }
+    }
+
+    /// One output row of the vertical-only 2x triangle filter (S440).
+    ///
+    /// Matches C jdsample.c `h1v2_fancy_upsample`:
+    /// `(3*cur + adj + bias) >> 2` with bias 1 for the top row
+    /// (adj = above) and bias 2 for the bottom row (adj = below); the
+    /// alternating bias avoids a systematic rounding drift. Shared by
+    /// the whole-plane `fancy_h1v2` and the row-streaming H1V2 decode
+    /// path so the rounding behaviour cannot silently diverge.
+    #[inline(always)]
+    pub(super) fn fancy_h1v2_row(cur: &[u8], adj: &[u8], out: &mut [u8], width: usize, bias: u16) {
+        for i in 0..width {
+            out[i] = ((3 * cur[i] as u16 + adj[i] as u16 + bias) >> 2) as u8;
+        }
+    }
+
+    /// Fancy h1v2 upsample: vertical-only 2x (for S440).
+    /// Each input row produces two output rows using triangle filter vertically.
+    /// Horizontal samples are copied 1:1.
+    pub(super) fn fancy_h1v2(
+        &self,
+        input: &[u8],
+        in_width: usize,
+        in_height: usize,
+        output: &mut [u8],
+        out_width: usize,
+    ) {
+        for y in 0..in_height {
+            let cur_row = &input[y * in_width..(y + 1) * in_width];
+            let above = if y > 0 {
+                &input[(y - 1) * in_width..y * in_width]
+            } else {
+                cur_row
+            };
+            let below = if y + 1 < in_height {
+                &input[(y + 1) * in_width..(y + 2) * in_width]
+            } else {
+                cur_row
+            };
+
+            let out_y_top = y * 2;
+            let out_y_bot = y * 2 + 1;
+            // split_at_mut to get non-overlapping mutable slices
+            let (top_half, bot_half) = output.split_at_mut(out_y_bot * out_width);
+            let out_top = &mut top_half[out_y_top * out_width..out_y_top * out_width + in_width];
+            let out_bot = &mut bot_half[..in_width];
+            Self::fancy_h1v2_row(cur_row, above, out_top, in_width, 1);
+            Self::fancy_h1v2_row(cur_row, below, out_bot, in_width, 2);
+        }
+    }
+
+    /// Return one decoded component at full output resolution.
+    ///
+    /// This mirrors `jdsample.c`'s per-component selection: full-size planes
+    /// are borrowed, 2:1 ratios use the fancy triangle filters when enabled,
+    /// and all other integral ratios use box replication.  The active source
+    /// area is repacked first so right-edge MCU padding is never treated as an
+    /// image sample by a fancy filter.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upsample_component_plane<'plane>(
+        &self,
+        component_plane: &'plane [u8],
+        component_index: usize,
+        frame: &FrameHeader,
+        mcus_x: usize,
+        mcus_y: usize,
+        comp_block_sizes: &[usize],
+        full_width: usize,
+        full_height: usize,
+        output_width: usize,
+        output_height: usize,
+        block_size: usize,
+    ) -> Result<(Cow<'plane, [u8]>, usize)> {
+        self.upsample_component_window(
+            component_plane,
+            component_index,
+            frame,
+            mcus_x,
+            mcus_y,
+            comp_block_sizes,
+            full_width,
+            full_height,
+            UpsampleWindow {
+                x: 0,
+                width: output_width,
+                uncropped_width: output_width,
+                reinit_upsampler: false,
+            },
+            output_height,
+            block_size,
+        )
+    }
+
+    /// [`Self::upsample_component_plane`] over the output columns a
+    /// horizontally cropped decode emits, upsampled as libjpeg upsamples them
+    /// (P4-244).
+    ///
+    /// `jpeg_crop_scanline` (`jdapistd.c`) narrows every component's
+    /// `downsampled_width` to the iMCU-aligned crop, so to the upsampler the
+    /// crop *is* the image: the fancy filters replicate the edge sample at
+    /// both crop edges instead of reading the real neighbours outside it. The
+    /// box-or-fancy choice for a 2:1 component (fancy only above two input
+    /// samples) is made from its uncropped width, unless the crop
+    /// re-initialised the upsampler (`window.reinit_upsampler`), in which case
+    /// it is made from the cropped width.
+    ///
+    /// Column 0 of the returned plane is output column `window.x`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upsample_component_window<'plane>(
+        &self,
+        component_plane: &'plane [u8],
+        component_index: usize,
+        frame: &FrameHeader,
+        mcus_x: usize,
+        mcus_y: usize,
+        comp_block_sizes: &[usize],
+        full_width: usize,
+        full_height: usize,
+        window: UpsampleWindow,
+        output_height: usize,
+        block_size: usize,
+    ) -> Result<(Cow<'plane, [u8]>, usize)> {
+        let component = frame.components.get(component_index).ok_or_else(|| {
+            JpegError::CorruptData(format!(
+                "missing component {component_index} for colorspace conversion"
+            ))
+        })?;
+        let component_block_size = *comp_block_sizes.get(component_index).ok_or_else(|| {
+            JpegError::CorruptData(format!(
+                "missing IDCT block size for component {component_index}"
+            ))
+        })?;
+        let component_width =
+            mcus_x * component.horizontal_sampling as usize * component_block_size;
+        let component_height = mcus_y * component.vertical_sampling as usize * component_block_size;
+        let required_len = component_width
+            .checked_mul(component_height)
+            .ok_or_else(|| {
+                JpegError::CorruptData(format!(
+                    "component {component_index} plane dimensions overflow"
+                ))
+            })?;
+        if component_width == 0 || component_height == 0 || component_plane.len() < required_len {
+            return Err(JpegError::CorruptData(format!(
+                "invalid component {component_index} plane: {} bytes for {component_width}x{component_height}",
+                component_plane.len()
+            )));
+        }
+        if !full_width.is_multiple_of(component_width)
+            || !full_height.is_multiple_of(component_height)
+        {
+            return Err(JpegError::CorruptData(format!(
+                "non-integral upsample ratio for component {component_index}: \
+                 {component_width}x{component_height} -> {full_width}x{full_height}"
+            )));
+        }
+        let horizontal_factor = full_width / component_width;
+        let vertical_factor = full_height / component_height;
+        if horizontal_factor == 0 || vertical_factor == 0 {
+            return Err(JpegError::CorruptData(format!(
+                "zero upsample factor for component {component_index}"
+            )));
+        }
+        if horizontal_factor == 1 && vertical_factor == 1 {
+            if window.x.saturating_add(window.width) > component_width {
+                return Err(JpegError::CorruptData(format!(
+                    "component {component_index} output columns {}+{} exceed its plane width {component_width}",
+                    window.x, window.width
+                )));
+            }
+            return Ok((Cow::Borrowed(&component_plane[window.x..]), component_width));
+        }
+        if !window.x.is_multiple_of(horizontal_factor) {
+            return Err(JpegError::CorruptData(format!(
+                "crop offset {} is not on a component {component_index} sample boundary",
+                window.x
+            )));
+        }
+
+        let source_x: usize = window.x / horizontal_factor;
+        let active_width: usize = window.width.div_ceil(horizontal_factor);
+        let active_height: usize = output_height.div_ceil(vertical_factor);
+        if source_x.saturating_add(active_width) > component_width
+            || active_height > component_height
+        {
+            return Err(JpegError::CorruptData(format!(
+                "component {component_index} active area exceeds its plane: \
+                 active={active_width}x{active_height} at x={source_x}, \
+                 plane={component_width}x{component_height}"
+            )));
+        }
+        let mut active: Vec<u8> =
+            try_reserved_vec(active_width * active_height, "active component area")?;
+        for row in 0..active_height {
+            let start = row * component_width + source_x;
+            active.extend_from_slice(&component_plane[start..start + active_width]);
+        }
+
+        let mut full: Vec<u8> =
+            try_zeroed_bytes(full_width * full_height, "upsampled component plane")?;
+        // C disables fancy upsampling for a 1x1 scaled IDCT, and for the
+        // horizontal 2:1 kernels when the input is at most two pixels wide
+        // (`jinit_upsampler`). That choice sees the uncropped width unless the
+        // crop re-ran `jinit_upsampler` with the cropped widths.
+        let fancy_input_width: usize = if window.reinit_upsampler {
+            active_width
+        } else {
+            window.uncropped_width.div_ceil(horizontal_factor)
+        };
+        let horizontal_fancy_too_narrow: bool = horizontal_factor == 2 && fancy_input_width <= 2;
+        let use_box_filter = self.fast_upsample || block_size == 1 || horizontal_fancy_too_narrow;
+        if use_box_filter {
+            upsample_generic_nearest(
+                &active,
+                active_width,
+                active_height,
+                &mut full,
+                full_width,
+                horizontal_factor,
+                vertical_factor,
+            );
+        } else if horizontal_factor == 2 && active_width == 2 && vertical_factor <= 2 {
+            fancy_upsample_two_columns(
+                &active,
+                active_height,
+                vertical_factor,
+                &mut full,
+                full_width,
+            );
+        } else if horizontal_factor == 2 && vertical_factor == 1 {
+            for row in 0..active_height {
+                self.fancy_upsample_h2v1(
+                    &active[row * active_width..(row + 1) * active_width],
+                    active_width,
+                    &mut full[row * full_width..(row + 1) * full_width],
+                );
+            }
+        } else if horizontal_factor == 2 && vertical_factor == 2 {
+            fancy_h2v2_strided_dispatch(
+                &active,
+                active_width,
+                active_width,
+                active_height,
+                &mut full,
+                full_width,
+            );
+        } else if horizontal_factor == 1 && vertical_factor == 2 {
+            self.fancy_h1v2(&active, active_width, active_height, &mut full, full_width);
+        } else {
+            upsample_generic_nearest(
+                &active,
+                active_width,
+                active_height,
+                &mut full,
+                full_width,
+                horizontal_factor,
+                vertical_factor,
+            );
+        }
+
+        Ok((Cow::Owned(full), full_width))
+    }
+
+    /// Produce grayscale output through the same two conversions as
+    /// libjpeg-turbo's `jdcolor.c`: YCbCr/gray copies the fully upsampled
+    /// component 0, while JCS_RGB applies the fixed-point RGB→Y matrix after
+    /// all three component planes have been upsampled.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_grayscale_override(
+        &self,
+        component_planes: &[Vec<u8>],
+        frame: &FrameHeader,
+        out_width: usize,
+        out_height: usize,
+        uncropped_out_width: usize,
+        full_width: usize,
+        full_height: usize,
+        mcus_x: usize,
+        mcus_y: usize,
+        block_size: usize,
+        comp_block_sizes: &[usize],
+        crop_x: Option<usize>,
+        icc_profile: Option<Vec<u8>>,
+        exif_data: Option<Vec<u8>>,
+        warnings: Vec<DecodeWarning>,
+    ) -> Result<Image> {
+        let jpeg_color_space = self.detect_color_space();
+        let (required_components, geometry_components): (usize, usize) = match jpeg_color_space {
+            ColorSpace::Grayscale if frame.components.len() == 1 => (1, 1),
+            ColorSpace::YCbCr if frame.components.len() == 3 => (1, 3),
+            ColorSpace::Rgb if frame.components.len() == 3 => (3, 3),
+            other => {
+                return Err(JpegError::Unsupported(format!(
+                    "cannot convert {other:?} JPEG with {} components to grayscale (C: JERR_CONVERSION_NOTIMPL)",
+                    frame.components.len()
+                )));
+            }
+        };
+        if comp_block_sizes.len() < geometry_components {
+            return Err(JpegError::CorruptData(format!(
+                "{jpeg_color_space:?} grayscale conversion needs {geometry_components} component geometries, got {}",
+                comp_block_sizes.len()
+            )));
+        }
+        if component_planes.len() < required_components {
+            return Err(JpegError::CorruptData(format!(
+                "{jpeg_color_space:?} grayscale conversion needs {required_components} components, got {}",
+                component_planes.len()
+            )));
+        }
+        // Preserve P4-21's strict contract.  Grayscale needs only component
+        // 0, but a strict YCbCr decode still rejects streams where chroma
+        // out-samples luma; lenient mode is the opt-in that accepts them.
+        if !self.lenient && jpeg_color_space == ColorSpace::YCbCr {
+            Self::reject_chroma_outsampling_luma(
+                frame,
+                mcus_x,
+                mcus_y,
+                comp_block_sizes,
+                "grayscale",
+            )?;
+        }
+
+        let mut full_planes: Vec<Cow<'_, [u8]>> = Vec::with_capacity(required_components);
+        let mut strides: Vec<usize> = Vec::with_capacity(required_components);
+        for (component_index, component_plane) in component_planes
+            .iter()
+            .take(required_components)
+            .enumerate()
+        {
+            let (full_plane, stride) = self.upsample_component_plane(
+                component_plane,
+                component_index,
+                frame,
+                mcus_x,
+                mcus_y,
+                comp_block_sizes,
+                full_width,
+                full_height,
+                uncropped_out_width,
+                out_height,
+                block_size,
+            )?;
+            full_planes.push(full_plane);
+            strides.push(stride);
+        }
+
+        let output_x_offset = crop_x.unwrap_or(0);
+        if output_x_offset.saturating_add(out_width) > full_width || out_height > full_height {
+            return Err(JpegError::CorruptData(format!(
+                "grayscale output region {output_x_offset}+{out_width}x{out_height} exceeds {full_width}x{full_height}"
+            )));
+        }
+        let mut data: Vec<u8> =
+            try_reserved_vec(out_width * out_height, "grayscale override output")?;
+        if jpeg_color_space == ColorSpace::Rgb {
+            for y in 0..out_height {
+                let red_row = &full_planes[0][y * strides[0]..];
+                let green_row = &full_planes[1][y * strides[1]..];
+                let blue_row = &full_planes[2][y * strides[2]..];
+                for x in output_x_offset..output_x_offset + out_width {
+                    // `jdcolor.c::rgb_gray_convert`: FIX(0.299) * R +
+                    // FIX(0.587) * G + FIX(0.114) * B + ONE_HALF, >> 16.
+                    let y_sample = (19595 * red_row[x] as u32
+                        + 38470 * green_row[x] as u32
+                        + 7471 * blue_row[x] as u32
+                        + 32768)
+                        >> 16;
+                    data.push(y_sample as u8);
+                }
+            }
+        } else {
+            for y in 0..out_height {
+                let row = &full_planes[0][y * strides[0] + output_x_offset
+                    ..y * strides[0] + output_x_offset + out_width];
+                data.extend_from_slice(row);
+            }
+        }
+
+        Ok(Image {
+            xmp_data: try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?,
+            iptc_data: try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?,
+            width: out_width,
+            height: out_height,
+            pixel_format: PixelFormat::Grayscale,
+            precision: 8,
+            data,
+            icc_profile,
+            exif_data,
+            comment: try_clone_opt_string(&self.metadata.comment, "COM comment")?,
+            density: self.metadata.density,
+            saved_markers: try_clone_saved_markers(&self.metadata.saved_markers)?,
+            warnings,
+        })
+    }
+
+    /// P4-21's strict contract for a three-component YCbCr source: refuse a
+    /// stream in which a chroma component out-samples luma. Lenient decoding
+    /// is the opt-in that accepts such (legal) streams; callers check that.
+    /// `conversion` names the requested output in the error message.
+    fn reject_chroma_outsampling_luma(
+        frame: &FrameHeader,
+        mcus_x: usize,
+        mcus_y: usize,
+        comp_block_sizes: &[usize],
+        conversion: &str,
+    ) -> Result<()> {
+        let component_width = |index: usize| {
+            mcus_x * frame.components[index].horizontal_sampling as usize * comp_block_sizes[index]
+        };
+        let component_height = |index: usize| {
+            mcus_y * frame.components[index].vertical_sampling as usize * comp_block_sizes[index]
+        };
+        let luma_width = component_width(0);
+        let luma_height = component_height(0);
+        let cb_width = component_width(1);
+        let cb_height = component_height(1);
+        let cr_width = component_width(2);
+        let cr_height = component_height(2);
+        if [
+            luma_width,
+            luma_height,
+            cb_width,
+            cb_height,
+            cr_width,
+            cr_height,
+        ]
+        .contains(&0)
+        {
+            return Err(JpegError::CorruptData(format!(
+                "cannot validate {conversion} sampling factors with zero component geometry"
+            )));
+        }
+        let cb_h_factor = luma_width / cb_width;
+        let cb_v_factor = luma_height / cb_height;
+        let cr_h_factor = luma_width / cr_width;
+        let cr_v_factor = luma_height / cr_height;
+        if cb_h_factor == 0 || cb_v_factor == 0 || cr_h_factor == 0 || cr_v_factor == 0 {
+            return Err(JpegError::CorruptData(format!(
+                "chroma upsample factor zero (a chroma component out-samples luma): \
+                 cb={cb_h_factor}x{cb_v_factor} cr={cr_h_factor}x{cr_v_factor}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `jpeg_crop_scanline` would re-initialise libjpeg's upsampler
+    /// for this crop: it does when *any* component's `downsampled_width`
+    /// falls from at least two samples to fewer (`jdapistd.c`), and
+    /// `jinit_upsampler` then re-picks *every* component's method from the
+    /// cropped widths. A component's width is the output width divided,
+    /// rounding up, by its upsampling ratio, as in
+    /// [`Self::upsample_component_window`].
+    fn crop_reinitialises_upsampler(
+        frame: &FrameHeader,
+        mcus_x: usize,
+        comp_block_sizes: &[usize],
+        full_width: usize,
+        out_width: usize,
+        uncropped_out_width: usize,
+    ) -> bool {
+        frame
+            .components
+            .iter()
+            .zip(comp_block_sizes)
+            .any(|(component, &component_block_size)| {
+                let plane_width: usize =
+                    mcus_x * component.horizontal_sampling as usize * component_block_size;
+                if plane_width == 0 || !full_width.is_multiple_of(plane_width) {
+                    return false;
+                }
+                let ratio: usize = full_width / plane_width;
+                ratio != 0
+                    && out_width.div_ceil(ratio) < 2
+                    && uncropped_out_width.div_ceil(ratio) >= 2
+            })
+    }
+
+    /// Produce YCbCr output as libjpeg does for `out_color_space =
+    /// JCS_YCbCr` (issue #683, P4-244).
+    ///
+    /// `jdsample.c::jinit_upsampler` picks each component's upsampling
+    /// method from the component geometry and `do_fancy_upsampling` alone —
+    /// never from the output colour space — so every component is upsampled
+    /// exactly as libjpeg upsamples it for RGB output, by
+    /// [`Self::upsample_component_window`].
+    /// `jdcolor.c` then applies `null_convert`, which interleaves the planes
+    /// unchanged. That null conversion is the only one C permits into
+    /// `JCS_YCbCr`: any other source colour space is
+    /// `JERR_CONVERSION_NOTIMPL`.
+    ///
+    /// The image keeps the three-sample [`PixelFormat::Rgb`] label, as this
+    /// override always has; its samples are Y, Cb, Cr.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_ycbcr_override(
+        &self,
+        component_planes: &[Vec<u8>],
+        frame: &FrameHeader,
+        out_width: usize,
+        out_height: usize,
+        uncropped_out_width: usize,
+        full_width: usize,
+        full_height: usize,
+        mcus_x: usize,
+        mcus_y: usize,
+        block_size: usize,
+        comp_block_sizes: &[usize],
+        crop_x: Option<usize>,
+        icc_profile: Option<Vec<u8>>,
+        exif_data: Option<Vec<u8>>,
+        warnings: Vec<DecodeWarning>,
+    ) -> Result<Image> {
+        let jpeg_color_space: ColorSpace = self.detect_color_space();
+        if jpeg_color_space != ColorSpace::YCbCr || frame.components.len() != 3 {
+            return Err(JpegError::Unsupported(format!(
+                "cannot output YCbCr from a {jpeg_color_space:?} JPEG with {} components (C: JERR_CONVERSION_NOTIMPL)",
+                frame.components.len()
+            )));
+        }
+        if comp_block_sizes.len() < 3 || component_planes.len() < 3 {
+            return Err(JpegError::CorruptData(format!(
+                "YCbCr output needs 3 decoded components, got {} planes and {} geometries",
+                component_planes.len(),
+                comp_block_sizes.len()
+            )));
+        }
+        if !self.lenient {
+            Self::reject_chroma_outsampling_luma(frame, mcus_x, mcus_y, comp_block_sizes, "YCbCr")?;
+        }
+
+        let output_x_offset: usize = crop_x.unwrap_or(0);
+        if output_x_offset.saturating_add(out_width) > full_width || out_height > full_height {
+            return Err(JpegError::CorruptData(format!(
+                "YCbCr output region {output_x_offset}+{out_width}x{out_height} exceeds {full_width}x{full_height}"
+            )));
+        }
+        let window: UpsampleWindow = UpsampleWindow {
+            x: output_x_offset,
+            width: out_width,
+            uncropped_width: uncropped_out_width,
+            reinit_upsampler: Self::crop_reinitialises_upsampler(
+                frame,
+                mcus_x,
+                comp_block_sizes,
+                full_width,
+                out_width,
+                uncropped_out_width,
+            ),
+        };
+        let mut full_planes: Vec<Cow<'_, [u8]>> = Vec::with_capacity(3);
+        let mut strides: Vec<usize> = Vec::with_capacity(3);
+        for (component_index, component_plane) in component_planes.iter().take(3).enumerate() {
+            let (full_plane, stride) = self.upsample_component_window(
+                component_plane,
+                component_index,
+                frame,
+                mcus_x,
+                mcus_y,
+                comp_block_sizes,
+                full_width,
+                full_height,
+                window,
+                out_height,
+                block_size,
+            )?;
+            full_planes.push(full_plane);
+            strides.push(stride);
+        }
+
+        let row_bytes: usize = out_width.checked_mul(3).ok_or_else(|| {
+            JpegError::Unsupported(format!("YCbCr output width {out_width} overflows"))
+        })?;
+        let total_bytes: usize = row_bytes.checked_mul(out_height).ok_or_else(|| {
+            JpegError::Unsupported(format!(
+                "YCbCr output {out_width}x{out_height} overflows usize"
+            ))
+        })?;
+        let mut data: Vec<u8> = try_zeroed_bytes(total_bytes, "YCbCr override output")?;
+        if row_bytes > 0 {
+            for (y, out_row) in data.chunks_exact_mut(row_bytes).enumerate() {
+                // Column 0 of each windowed plane is output column `window.x`.
+                let source_row = |plane: usize| {
+                    let start = y * strides[plane];
+                    &full_planes[plane][start..start + out_width]
+                };
+                let (luma, cb, cr) = (source_row(0), source_row(1), source_row(2));
+                for (pixel, ((&y_sample, &cb_sample), &cr_sample)) in
+                    out_row.chunks_exact_mut(3).zip(luma.iter().zip(cb).zip(cr))
+                {
+                    pixel.copy_from_slice(&[y_sample, cb_sample, cr_sample]);
+                }
+            }
+        }
+
+        Ok(Image {
+            xmp_data: try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?,
+            iptc_data: try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?,
+            width: out_width,
+            height: out_height,
+            pixel_format: PixelFormat::Rgb,
+            precision: 8,
+            data,
+            icc_profile,
+            exif_data,
+            comment: try_clone_opt_string(&self.metadata.comment, "COM comment")?,
+            density: self.metadata.density,
+            saved_markers: try_clone_saved_markers(&self.metadata.saved_markers)?,
+            warnings,
+        })
+    }
+}
+
+/// Copy an `N x N` IDCT block, row by row, into `dst`, whose rows are
+/// `stride` apart. `dst` spans `(N - 1) * stride + N` bytes.
+///
+/// `N` is a constant so each row's copy is a fixed-size store the compiler
+/// inlines. With the size known only at run time every row was a `memcpy`
+/// call; making it constant recovered about 3% of a 1/4-scale decode on
+/// x86_64 (P4-275).
+#[inline(always)]
+fn copy_block_rows<const N: usize>(dst: &mut [u8], stride: usize, block: &[u8]) {
+    // The caller sliced `dst` to the block's checked span; these hold by
+    // construction and guard a future caller that skips the check.
+    debug_assert_eq!(block.len(), N * N);
+    debug_assert!(dst.len() >= (N - 1) * stride + N);
+    for (row, samples) in block.chunks_exact(N).enumerate() {
+        let start: usize = row * stride;
+        dst[start..start + N].copy_from_slice(samples);
+    }
+}
+
+#[cfg(test)]
+mod idct_block_into_tests {
+    use super::Decoder;
+    use crate::common::error::JpegError;
+    use crate::common::types::{DctMethod, PixelFormat, Subsampling};
+    use crate::decode::{idct_extended, idct_scaled};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    const CANARY: u8 = 0xA5;
+
+    /// A real decoder (default ISLOW, the build's SIMD routines) to call the
+    /// method on; the frame itself is irrelevant.
+    fn decoder_bytes() -> Vec<u8> {
+        let rgb: Vec<u8> = (0..16 * 16 * 3)
+            .map(|i: usize| (i * 7 % 251) as u8)
+            .collect();
+        crate::api::high_level::compress(&rgb, 16, 16, PixelFormat::Rgb, 90, Subsampling::S444)
+            .expect("encode")
+    }
+
+    /// The safe fixed-size kernel for `n`, as the reference block.
+    fn reference_block(
+        decoder: &Decoder<'_>,
+        coeffs: &[i16; 64],
+        quant: &[u16; 64],
+        n: usize,
+    ) -> Vec<u8> {
+        macro_rules! run {
+            ($kernel:path, $len:literal) => {{
+                let mut out: [u8; $len] = [0u8; $len];
+                $kernel(coeffs, quant, &mut out);
+                out.to_vec()
+            }};
+        }
+        match n {
+            8 => {
+                let mut out: [u8; 64] = [0u8; 64];
+                (decoder.idct_fn())(coeffs, quant, &mut out);
+                out.to_vec()
+            }
+            16 => run!(idct_extended::idct_16x16, 256),
+            15 => run!(idct_extended::idct_15x15, 225),
+            14 => run!(idct_extended::idct_14x14, 196),
+            13 => run!(idct_extended::idct_13x13, 169),
+            12 => run!(idct_extended::idct_12x12, 144),
+            11 => run!(idct_extended::idct_11x11, 121),
+            10 => run!(idct_extended::idct_10x10, 100),
+            9 => run!(idct_extended::idct_9x9, 81),
+            7 => run!(idct_extended::idct_7x7, 49),
+            6 => run!(idct_extended::idct_6x6, 36),
+            5 => run!(idct_extended::idct_5x5, 25),
+            4 => run!(idct_scaled::idct_4x4, 16),
+            3 => run!(idct_extended::idct_3x3, 9),
+            2 => run!(idct_scaled::idct_2x2, 4),
+            _ => vec![idct_scaled::idct_1x1(coeffs, quant)],
+        }
+    }
+
+    /// Every block size lands its `n` rows of `n` samples at `offset`,
+    /// `stride` apart, equal to the safe kernel, and touches nothing else:
+    /// for each DCT method (8x8 ISLOW pins the strided SIMD kernel against
+    /// the safe one; IFAST and Float take the stack block), at the tight
+    /// stride `n` and a padded one, each under two canaries so a stray store
+    /// of the canary's own value cannot hide.
+    #[test]
+    fn idct_block_into_writes_each_size_at_its_stride_and_nothing_else() {
+        let jpeg: Vec<u8> = decoder_bytes();
+        let mut coeffs: [i16; 64] = [0; 64];
+        for (i, c) in coeffs.iter_mut().enumerate().take(20) {
+            *c = (i as i16 * 37 % 61) - 30;
+        }
+        coeffs[0] = 120;
+        let quant: [u16; 64] = core::array::from_fn(|i: usize| 1 + (i as u16 % 7));
+        for method in [DctMethod::IsLow, DctMethod::IsFast, DctMethod::Float] {
+            let mut decoder: Decoder<'_> = Decoder::new(&jpeg).expect("header");
+            decoder.set_dct_method(method);
+            for n in 1..=16usize {
+                let expected: Vec<u8> = reference_block(&decoder, &coeffs, &quant, n);
+                let cases = [n, n + 5].into_iter().flat_map(|stride: usize| {
+                    [0xA5u8, 0x5A]
+                        .into_iter()
+                        .map(move |canary: u8| (stride, canary))
+                });
+                for (stride, canary) in cases {
+                    let offset: usize = stride + 2;
+                    let span: usize = (n - 1) * stride + n;
+                    let mut plane: Vec<u8> = vec![canary; offset + span + 4];
+                    decoder
+                        .idct_block_into(&coeffs, &quant, &mut plane, offset, stride, n)
+                        .unwrap_or_else(|e| panic!("{method:?} n={n} stride={stride}: {e}"));
+                    for (i, &byte) in plane.iter().enumerate() {
+                        let want: u8 = i
+                            .checked_sub(offset)
+                            .map(|rel| (rel / stride, rel % stride))
+                            .filter(|&(row, col)| row < n && col < n)
+                            .map_or(canary, |(row, col)| expected[row * n + col]);
+                        assert_eq!(
+                            byte, want,
+                            "{method:?} n={n} stride={stride} canary={canary:#04x} byte {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A block one byte too long for its plane, or a stride narrower than
+    /// the block, is an error and writes nothing.
+    #[test]
+    fn idct_block_into_refuses_a_block_that_does_not_fit() {
+        let jpeg: Vec<u8> = decoder_bytes();
+        let decoder: Decoder<'_> = Decoder::new(&jpeg).expect("header");
+        let coeffs: [i16; 64] = [64; 64];
+        let quant: [u16; 64] = [1; 64];
+        for n in [1usize, 4, 8, 16] {
+            let stride: usize = n + 3;
+            let span: usize = (n - 1) * stride + n;
+            let mut plane: Vec<u8> = vec![CANARY; span - 1];
+            // `CorruptData`, not `Unsupported`, which the C ABI reports as
+            // `JERR_NOTIMPL`.
+            assert!(matches!(
+                decoder.idct_block_into(&coeffs, &quant, &mut plane, 0, stride, n),
+                Err(JpegError::CorruptData(_))
+            ));
+            let mut plane2: Vec<u8> = vec![CANARY; span + 10];
+            assert!(decoder
+                .idct_block_into(&coeffs, &quant, &mut plane2, usize::MAX - 2, stride, n)
+                .is_err());
+            if n > 1 {
+                assert!(decoder
+                    .idct_block_into(&coeffs, &quant, &mut plane2, 0, n - 1, n)
+                    .is_err());
+            }
+            assert!(
+                plane.iter().chain(&plane2).all(|&b| b == CANARY),
+                "n={n} wrote on error"
+            );
+        }
+        let mut plane: Vec<u8> = vec![CANARY; 64];
+        assert!(decoder
+            .idct_block_into(&coeffs, &quant, &mut plane, 0, 8, 17)
+            .is_err());
+        assert!(decoder
+            .idct_block_into(&coeffs, &quant, &mut plane, 0, 8, 0)
+            .is_err());
+    }
+}
+
+#[cfg(test)]
+mod fancy_h2v2_row_dispatch_tests {
+    use super::fancy_h2v2_row_dispatch;
+
+    /// P4-285: the row dispatch reaches the NEON kernel on aarch64 and the AVX2
+    /// or SSE2 one on x86_64 (wasm32 has no arm, P4-287), whose output must be
+    /// the scalar filter's byte for byte, at widths 1-70 (one
+    /// and two samples included, which the kernels hand to the scalar path),
+    /// and must not write past the `2 * width` samples the scalar filter writes.
+    #[test]
+    fn the_row_dispatch_matches_the_scalar_filter_at_every_width() {
+        let mut seed: u32 = 0x1234_5678;
+        let mut next = move || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u8
+        };
+        for width in 1..=70usize {
+            for _ in 0..8 {
+                let cur: Vec<u8> = (0..width).map(|_| next()).collect();
+                let neighbor: Vec<u8> = (0..width).map(|_| next()).collect();
+                let mut expected: Vec<u8> = vec![0xA5; width * 2 + 16];
+                crate::decode::upsample::fancy_h2v2_row(&cur, &neighbor, &mut expected, width);
+                let mut actual: Vec<u8> = vec![0xA5; width * 2 + 16];
+                fancy_h2v2_row_dispatch(&cur, &neighbor, &mut actual, width);
+                assert_eq!(actual, expected, "width {width}");
+            }
+        }
+    }
+}

@@ -1,0 +1,1056 @@
+# Changelog
+
+All notable changes to the `libjpeg-turbo-rs` workspace are documented
+here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+versions follow [SemVer](https://semver.org/). Entries before v0.6.0 predate
+this file — see the [GitHub releases](https://github.com/developer0hye/libjpeg-turbo-rs/releases)
+and `git log` between tags.
+
+## [Unreleased]
+
+### Added
+
+- **`Decoder::into_raw_strips`** (P4-268): a `RawStripReader` that lends the raw
+  component planes one iMCU row at a time (`next_strip`, `for_each_strip`,
+  `finish`), so callers collect them into buffers they own. Single-scan
+  Huffman streams are decoded row by row, so the working set is one iMCU row
+  (68 KB against `decode_raw`'s 6.3 MB on a 2048x2048 4:2:0 frame), at
+  `decode_raw`'s speed on aarch64 (P4-271). Active rows match libjpeg's
+  `jpeg_read_raw_data`.
+- **`yuv::decompress_to_yuv_planes_into`** and `yuv::YuvPlaneMut`: the
+  `decompress_to_yuv_planes` samples written into caller planes at caller
+  strides. Every destination is checked before decoding.
+  **`Decoder::decode_yuv_planes_into`** does the same with a configured
+  decoder, so limits, leniency, the `stop_on_warning` marker check and a
+  resync strategy apply (the strategy where `decode_raw` consults it:
+  sequential Huffman scans, not lenient interleaved ones, P4-270), and
+  **`Decoder::decode_yuv_planes_into_with_warnings`** also returns the
+  warnings a lenient decode recovered from (P4-273). A decode error can
+  leave the planes partly written: the iMCU rows decoded before it hold
+  their samples.
+
+### Changed
+
+- The decoder's IDCT writes are bounds-checked: the scan drivers (baseline,
+  arithmetic, progressive, incremental, raw strips) and
+  `ProgressiveDecoder::output` pass a plane slice instead of a raw pointer, and
+  a block outside its plane is a `CorruptData` error rather than an
+  out-of-bounds write. Only 8x8 ISLOW blocks still reach a raw-pointer
+  (strided SIMD) kernel, through one crate-internal function that checks the
+  destination length itself; every other size and DCT method runs the safe
+  kernels. Decode speed is unchanged within measurement noise on every path
+  and scale on Apple aarch64. On x86_64, 1/4-scale decodes are about 2%
+  slower and grayscale and 8K 1-1.5% at the default profile (P4-275); on a
+  Cortex-A53 the change shifted the Huffman loop's codegen by 4-5% until
+  P4-282.
+- 8-bit sequential Huffman decodes are faster on in-order ARM cores
+  (P4-282): each block's Huffman decode now runs out of line with the bit
+  cursor in registers, so its codegen no longer depends on the surrounding
+  decode loop. On a Cortex-A53 with Rust 1.100, baseline `decode_raw` was
+  then 5-8.5% faster than 0.8.0 (4.7-7.1% with LTO), where the unreleased
+  tree before this change was 4-6% slower, and `decompress` 7-12% faster
+  than that tree; baseline decodes on Apple M-series were 1.4-3.2% faster.
+  The refill change below sets the current figures. On native x86_64
+  (i5-10400) this change, the refill change and the strip reader's
+  register cursor (P4-271) together leave grayscale and progressive within
+  0.3% of the tree before them in a default-profile dependent build, and 8K
+  and 1/4-scale baseline decodes 1.7-3.6% faster (P4-280); with thin LTO,
+  grayscale is 1.0-1.1% slower, as much as the same-code `zune-jpeg`
+  control moved. Progressive decodes on the A53 are
+  unchanged (their gap there is P4-283).
+- The bit reader's refill takes the bytes it needs with one 8-byte load
+  when none of them is `0xFF` (P4-284), which keeps the Huffman loop's
+  codegen the same across compilers: with Rust 1.99 the change above had
+  left the A53 strip decode 4% slower than before it. Pinned on a
+  Cortex-A53 with Rust 1.99 and 1.100, `decode_raw` is 4-7% faster than
+  0.8.0 and the strips within 0.8% of their speed before the change above
+  or faster; Apple M-series decodes gain another 2-4%.
+- aarch64 4:2:0 RGB decodes use the NEON fancy upsample, which the row
+  dispatch lacked, and the grayscale expansion to RGB, RGBA and RGB565
+  walks whole pixels instead of matching the format per pixel (P4-285): on
+  a Cortex-A53 grayscale `decompress_into` RGB is 19% faster and 4:2:0
+  3-4% faster; on Apple M-series 20% and 4% (only RGB output was timed).
+
+### Removed
+
+- The `pub unsafe fn` strided IDCT wrappers in the low-level
+  `decode::idct_extended` (`idct_{3,5..7,9..16}x*_strided`) and
+  `decode::idct_scaled` (`idct_{4x4,2x2,1x1}_strided`) modules. Those module
+  paths are outside the supported API (`docs/STABILITY.md`); the safe
+  fixed-size kernels next to them remain.
+
+### Fixed
+
+- `yuv::decompress_to_yuv_planes` / `decompress_to_yuv` panicked (divide by
+  zero) on a three- or four-component frame whose SOF height is 0. They now
+  return `CorruptData`, as libjpeg refuses such a frame (`JERR_EMPTY_IMAGE`).
+  A grayscale one still returns an empty plane (P4-269).
+
+## [0.9.0] - 2026-11-01
+
+### Added
+
+- **Lenient 12-bit and lossless decodes** (P4-254):
+  `precision::decompress_12bit_lenient`, `raw_data_12::decompress_raw_12_lenient`
+  and `precision::decompress_lossless_arbitrary_lenient` decode a stream whose
+  entropy-coded data ends before the last MCU as djpeg does, and return the
+  warnings with the image. Other corruption is still an error.
+- **`Decoder::decode_raw_with_warnings`** returns `decode_raw`'s component
+  planes together with the warnings `decode_image` reports for the same
+  stream: the blocks a lenient decode concealed (`HuffmanError`, capped by
+  `WarningsSuppressed`) and stray bytes between markers (`ExtraneousData`).
+  `decode_raw` drops them, so a caller decoding planes leniently could not
+  tell recovered output from clean output.
+- **`TjHandle::scaling_factor`** returns the factor `set_scaling_factor`
+  set; `TjHandle::decompress_to_yuv_planes` now applies it (P4-234, #667).
+- **Supported root paths for module-only APIs** (P4-222): `libjpeg_turbo_rs::yuv`
+  (`encode_yuv`, `compress_from_yuv`, `decompress_to_yuv`, `decode_yuv` and
+  their `*_planes` forms), `StreamingDecoder`, `CompressParams` and
+  `compress_with_params`. Import these from the root; the `api`, `common`,
+  `decode`, `encode`, `simd` and `transform` module paths are outside the
+  supported API and will be narrowed (`docs/PUBLIC_API_REVIEW.md`).
+
+- **`precision::decompress_12bit_with_limits` and
+  `decompress_16bit_with_limits`** decode under a caller's `DecodeLimits`
+  (P4-199, #620). `max_scans` bounds the header walk; the width, height and
+  pixel caps are checked against the SOF; `max_memory` is checked against the
+  path's own planes and output before the first is allocated. Until now a
+  Rust caller had no way to give a 12- or 16-bit decode a budget.
+  `decompress_12bit` / `decompress_16bit` keep `DecodeLimits::default()`.
+- **`docs/STABILITY.md` "Limits and how they are applied" / "What the memory
+  budget covers"** document every limit and exactly which allocations the
+  `max_memory` / `TJPARAM_MAXMEMORY` estimate counts on each decode path and
+  which it does not; README "Resource limits" points there (#635).
+
+- **`Decoder::icc_profile`, `exif_data`, `xmp_data` and `iptc_data`** read
+  metadata from the parsed header without decoding pixels, returning the same
+  bytes a decode reports (#637).
+- **`SECURITY.md`, `docs/STABILITY.md`, `docs/RELEASE.md` and
+  `docs/security/AFFECTED_VERSIONS.md`** (P4-217, #638): supported versions and
+  private reporting, the SemVer/MSRV/feature/deprecation/error/thread policy
+  and what counts as public API, the release procedure, and which published
+  versions each known memory-safety or abort finding affects.
+- **API compatibility gate before every crates.io publish** (P4-217):
+  `release.yml`'s `semver-check` job runs `scripts/semver_check_release.sh`,
+  which compares each crate with the previous release tag on `cargo rustdoc
+  --locked` output and fails a version bump that does not allow the change.
+- **Prebuilt native bundles on every tagged release** (P4-131, #462).
+  `libjpeg-turbo-rs-capi-<version>-<target>.tar.gz` for
+  `x86_64`/`aarch64-unknown-linux-gnu` and `x86_64`/`aarch64-apple-darwin`,
+  each carrying the libraries with their SONAME chains, the five public
+  headers, both `.pc` files and `JPEGConfig.cmake`, with a single `SHA256SUMS`
+  manifest attached beside them. Replacing a system `libjpeg.so.8` no longer
+  requires cloning the repository and installing a Rust toolchain. The bundle
+  is `scripts/install_capi.sh`'s output archived unchanged — one staging path,
+  which is what P4-124 needs before the downstream harnesses can test the tree
+  you download; today they still stage the raw cargo cdylib. See
+  [`docs/RELEASE_ARTIFACTS.md`](docs/RELEASE_ARTIFACTS.md) for verification and
+  install steps, and for what is still missing: no first-party deb/rpm.
+- **Every native bundle is attested** (P4-131, #462). The job that builds a
+  bundle signs it through Sigstore with its own identity: SLSA build
+  provenance from `actions/attest-build-provenance`, and a CycloneDX SBOM of
+  the capi crate for the bundle's target — `<bundle>.cdx.json`, written by
+  `scripts/package_capi_release.sh --sbom` and attached with its checksum —
+  from `actions/attest`. `gh attestation verify <bundle> --repo
+  developer0hye/libjpeg-turbo-rs` checks where a download came from, which a
+  checksum beside the file never could; the Sigstore bundles are attached as
+  `<bundle>.tar.gz.{provenance,sbom}.sigstore.json` for offline use, and
+  `SHA256SUMS` now covers the SBOMs as well as the archives.
+- **A Windows bundle** (P4-131, #462).
+  `libjpeg-turbo-rs-capi-<version>-x86_64-pc-windows-msvc.tar.gz` ships
+  upstream's Visual C++ layout: `bin/jpeg8.dll` and `bin/turbojpeg.dll` (one
+  DLL under both names) with import libraries `lib/jpeg.lib` and
+  `lib/turbojpeg.lib` regenerated from the DLL's export table so that they
+  bind to the shipped names rather than to cargo's `libjpeg_turbo_rs_capi.dll`,
+  plus the same headers, `.pc` files, CMake config and licence texts as the
+  Unix bundles. It is staged by the same `scripts/install_capi.sh` (now run
+  under Git for Windows' bash; `--soname jpeg62.dll` is the v6b opt-in there),
+  checksummed and attested like the others, and the `install_layout` and
+  `release_bundle` suites now run for real on the Windows CI leg instead of
+  skipping. MSVC only — no MinGW bundle — and the DLL links the dynamic
+  Visual C++ runtime, as upstream's does.
+
+### Security
+
+- **Heap overflow in `tj3DecompressToYUV8` / `tj3DecompressToYUVPlanes8`**
+  (P4-234, #667; every published capi, 0.1.0-0.1.2). Both ignored the
+  handle's scaling factor and wrote full-size planes into a buffer the caller
+  had sized, as `turbojpeg.h` documents, for the scaled image — 6144 bytes
+  into a 1536-byte buffer for a 64x64 4:2:0 frame at 1/2. The legacy
+  `tjDecompressToYUV2` / `tjDecompressToYUVPlanes` shim recipe in
+  `docs/ABI_COMPATIBILITY.md` reaches the same call. `tj3DecompressToYUVPlanes8`
+  also honoured a stride shorter than its plane, running the last row past
+  a buffer sized `stride * height`, and `tj3DecompressToYUV8` grew its packed
+  planes infallibly from the caller's `align`, so an alignment of 2^30 aborted
+  the process. Both now decode the planes of the *scaled* frame, writing
+  exactly the `tj3YUVBufSize(TJSCALED(w), align, TJSCALED(h), subsamp)`
+  bytes, byte-identical to stock 3.2.0 at all sixteen scaling factors.
+  **Breaking (behaviour):** a stride shorter than its plane's width, or
+  negative, is
+  refused with "Invalid argument" as upstream refuses it, and padded planes
+  past `INT_MAX` are refused with "Image or row alignment is too large", as
+  upstream refuses them. The overruns are pinned in the C-boundary misuse
+  harness (`yuv_overrun`), which the sanitizer workflow runs under ASan with
+  every buffer flush against a guard page.
+
+### Changed
+
+- **Breaking (behaviour): non-standard `Encoder::sampling_factors` compose
+  with every mode** (P4-236, #664).
+  - Factors that map to no standard `Subsampling` (3x2, 1x4, a component 0
+    that is not the largest, …) used to take a baseline-only encoder.
+    `progressive`, `arithmetic`, `lossless`, restart intervals, optimized
+    Huffman, the DCT method and custom or 16-bit quantisation tables were
+    dropped, and `encode` returned an SOF0 stream.
+  - These now code as requested, byte-identical to `cjpeg -sample`.
+  - `lossless(true)` ignores the factors, as C does. A grayscale lossless
+    encode with an explicit sampling request no longer has its SOF patched to
+    that factor.
+  - Factor sets C refuses (more than 10 blocks per MCU) return `CorruptData`.
+  - Custom progressive scripts, smoothing, RGB-direct, four-factor CMYK,
+    grayscale conversion and installed Huffman tables now compose too
+    (P4-237, #673). The Rust-only `fancy_downsampling` prefilter remains refused.
+    Smoothing follows C's full-size/h2v2-only kernel selection and context-row
+    padding; single-component DC scans traverse their component's block grid.
+    The 10-block MCU limit is checked per scan, allowing larger factors when
+    the script uses only non-interleaved scans.
+  - Stock 3.2.0 ARM NEON mis-selects input rows for h2v2 components with
+    vertical factor > 1; Rust follows scalar C. This byte-parity exception is
+    tracked separately as P4-241 (#679).
+
+- **Breaking (behaviour): `Encoder::scan_script` is honoured on every
+  progressive path, and refused where none can follow it** (P4-210, #636).
+  The arithmetic-coded progressive encode (YCbCr, grayscale and RGB-direct)
+  and the Huffman RGB-direct one used to write C's default script and return
+  `Ok`; they now follow and validate the caller's script, byte-identical to
+  stock `cjpeg -scans` with `-arithmetic` / `-rgb`, and an invalid one returns
+  `JpegError::InvalidScanScript`. A script with `progressive(false)`, with
+  `lossless(true)` returns `JpegError::Unsupported` instead of being ignored.
+  Non-interleaved DC scans on the arithmetic path walk the component's own
+  block grid, as the Huffman path does since P4-211.
+
+- **Breaking (Rust API): a lenient decode's warning list is bounded, and
+  `DecodeWarning` is `#[non_exhaustive]`** (P4-215, #641). A stream corrupt in
+  every MCU used to return one `DecodeWarning::HuffmanError` (with its own
+  heap string) per MCU — about 67 M for a 65500x65500 4:4:4 frame. A decode
+  now records the first `MAX_DECODE_WARNINGS` (64, exported at the root) and
+  follows them with one new `DecodeWarning::WarningsSuppressed { count }` for
+  the rest, as C prints only the first warning and counts the others.
+  `TruncatedData` and `UnsupportedRecovered` are never suppressed. Exhaustive
+  `match`es on `DecodeWarning` need a wildcard arm. The list is also moved
+  into the `Image` instead of cloned.
+
+- **Zero-filled `u8` decode buffers are allocated with `alloc_zeroed` again**
+  (P4-228, #659). P4-209 made the owned decode output and the decoder planes
+  fallible, but by reserving and then filling them, which wrote every byte
+  once more than 0.8.0's `vec![0u8; n]` did. Fresh decodes of large images
+  were 2–5 % slower; on the Zen 3 reference runners they are back at 0.8.0's
+  speed, and allocator refusal still returns `AllocationFailed`.
+
+- **Breaking (Rust API): low-level modules and two exhaustively constructible
+  structs changed since 0.8.0** — the evidence for the next root release being
+  0.9.0 (`cargo-semver-checks` on `cargo rustdoc --locked` output,
+  `docs/RELEASE.md`). Covered API: `JpegCoefficients` (re-exported at the root)
+  gained the public field `saw_jfif_marker`, so a struct literal needs it.
+  Outside the covered API (`docs/STABILITY.md#what-is-public-api`): about
+  forty `simd::aarch64::*` / `simd::scalar::*` kernel entry points and
+  `encode::huffman_encode::BitWriter` are no longer public, `SimdRoutines` and
+  `EncoderSimdRoutines` lost or gained function-pointer fields, and
+  `decode::marker::JpegMetadata` gained fields. Use the root-level `Decoder`,
+  `Encoder` and `decompress*`/`compress*` APIs instead of these internals.
+
+- **`libjpeg-turbo-rs-image`: the `image` adapter decodes lazily, honours
+  `image::Limits`, and reports metadata** (P4-212, #637, under #635).
+  `JpegDecoder::new` now parses headers only and `read_image` decodes into
+  the caller's buffer; for 8-bit grayscale and YCbCr/RGB streams no second
+  decoded image exists (measured at 2048x1536 4:2:0: construction 37 KB, read
+  working set 4.7 MB against a 9.4 MB image — CMYK, 12-bit and lossless are
+  still staged, P4-213). `set_limits` applies `max_image_width`,
+  `max_image_height` and `max_alloc` before any pixel allocation.
+  `exif_metadata`, `xmp_metadata`, `iptc_metadata` and `orientation` return
+  what `image`'s built-in JPEG decoder returns for the same file. New:
+  `JpegDecoder::from_vec` (no input copy), `set_lenient`, and
+  `original_color_type()` (`Cmyk8` for four-component streams).
+  **Breaking for the adapter (next version 0.2.0):** `new`/`from_vec` no
+  longer validate entropy data, so a corrupt stream constructs and fails in
+  `read_image`; `read_image` and `JpegEncoder::write_image` require buffers of
+  exactly the image's size (both accepted longer ones); error categories moved
+  from `Decoding` (`Encoding` for the encoder) to `Limits` (limits,
+  allocation refusal), `Unsupported`, `Parameter` (buffer sizes) and
+  `IoError`, and the format hint is now
+  `ImageFormatHint::Exact(ImageFormat::Jpeg)`; asking `new_with_format` for
+  `Grayscale` from a CMYK/YCCK stream is refused at construction.
+- **Portable x86_64 builds reach the BMI2 Huffman tier and the FMA float
+  FDCT by runtime detection** (P4-133, #464). The 2026-09-08 portable-vs-native
+  A/B found only two wins a `target-cpu=native` build had over a stock
+  `cargo build --release`: BMI2's `SHLX`-family shifts in the Huffman bit
+  packer (1.3–2.9 % of a 1080p encode) and FMA in the `-dct float` FDCT
+  (18–23 %, because `f32::mul_add` is a libm call on a baseline build). Both
+  are now compiled as `target_feature` twins of the same bodies and selected
+  with the crate's `cpu_has!` pattern — the FMA twin once per encode in
+  `EncoderSimdRoutines::fdct_float_quantize`, the Huffman tier once per
+  encode on the operation's `BitWriter` — so a packaged library gets them
+  on the CPUs that have them. Output is unchanged: `mul_add` rounds once either way, and
+  the three Huffman tiers are one body, both asserted by new tests.
+  `EncoderSimdRoutines` gained a public `fdct_float_quantize` field; the type
+  has a private field and cannot be constructed outside the crate, so this is
+  additive. `HuffmanEncoder::encode_block_hoisted` is now `pub(crate)`: it
+  gained the writer's `AcTier`, which is crate-private. It took raw hoisted
+  `BitWriter` state that only the in-crate MCU loops can produce, so nothing
+  downstream could call it, but it was nameable, so this is a removal from
+  the public surface.
+- **The C reference submodule is libjpeg-turbo 3.2.0** (P4-130, #461).
+  `references/libjpeg-turbo` moved from 3.1.90 (3.2 beta1) to the 3.2.0 tag,
+  so the classic-ABI trace oracle built from it and every `j*.c:NNN` citation
+  in this repository now quote current upstream stable; the 207 citations the
+  tag's diff moved were remapped with it, and `docs/oracle_versions.tsv`
+  records the new row. One behaviour delta came with the sources: the classic
+  memory destination now reports a failed buffer doubling as
+  `JERR_OUT_OF_MEMORY` case 12 (3.2.0's number; it was 10) and a doubling that
+  would overflow `size_t` as case 13, matching `jdatadst.c` in the tree the
+  shim cites.
+- **Transcode header markers follow the colorspace classification, not the
+  source's Adobe byte** (P4-181, #581). `write_coefficients` and its
+  progressive/arithmetic/optimized siblings, and therefore
+  `transform_jpeg_with_options`, now classify the coefficient set the way
+  libjpeg's `default_decompress_parms` does — from the JFIF/Adobe state at
+  the *first* SOS — and emit the header `jpeg_set_colorspace` +
+  `write_file_header` would: JFIF for grayscale/YCbCr, Adobe APP14 with
+  transform 0 for RGB/CMYK and 2 for YCCK. A source Adobe transform byte is
+  no longer re-emitted verbatim (a bogus 255 made stock `djpeg` warn on our
+  output where `jpegtran`'s decoded cleanly), a JFIF+Adobe source no longer
+  gets a second, synthesized Adobe segment under `MarkerCopyMode::All`, that
+  mode now keeps non-JFIF APP0 segments (only a `JFIF\0` duplicate of the
+  written header is dropped, as `jcopy_markers_execute` does), and saved
+  markers — on the `Encoder` path too — are inserted after the writer's own
+  JFIF/Adobe header rather than before an Adobe segment. The `Decoder`
+  classifies from the same first-SOS state, so an Adobe marker that only
+  appears between scans no longer changes the decoded colorspace. The capi's
+  `jpeg_write_coefficients` no longer prepends its own Adobe APP14 on top of
+  the writer's.
+
+- **Breaking (C ABI, argument validation):** `tj3SaveImage8` now refuses a
+  negative `pitch` instead of reading it as "tightly packed", and
+  `tj3LoadImage8` now requires `align` to be a positive power of two instead
+  of clamping it with `align.max(1)` (P4-139, #478). Both match upstream,
+  which rejects the same values (`turbojpeg-mp.c:515-517` and `:321-325`);
+  `pitch == 0` still means dense and `align == 1` still means no padding.
+  A caller passing `-1` or `0` previously got a success return and a buffer
+  whose row stride they could not have predicted.
+- `tj3Compress12` / `tj3Compress16` now bound their source span in **bytes**
+  rather than samples (P4-139, #478). `slice::from_raw_parts` requires
+  `len * size_of::<T>() <= isize::MAX`, and the guards multiplied
+  `pitch * height` over two-byte elements without the x2, so a geometry whose
+  sample count fit `usize` while its byte span did not was accepted and built
+  an out-of-contract slice. Such a call is now refused; no geometry that was
+  accepted before and is representable is refused now.
+- The public buffer-sizing helpers (`jpeg_buf_size`, `transform_buf_size`,
+  `yuv_plane_size`, `yuv_buf_size`, `yuv_plane_width`/`_height`,
+  `calc_jpeg_dimensions`, `calc_output_dimensions`) return **0** for geometry
+  whose size is not representable, where they previously returned a wrapped
+  product (P4-139, #478). Their signatures are infallible `usize`, so 0 is the refusal — the
+  same answer the C entry points give, and one a caller cannot mistake for a
+  usable capacity. Every size a caller could previously use is unchanged.
+- `wasm32` with `+simd128` but **without** the Cargo `simd` feature now uses
+  the scalar path, honoring the feature exactly as aarch64/x86_64 always did
+  (P4-135 criterion 5, #474). Previously the hand-written SIMD kernels were
+  selected on the target feature alone. The published wasm wrapper crate
+  enables `simd` and is unaffected; a consumer depending on the core crate
+  with `default-features = false` who wants the hand-written kernels must
+  enable the `simd` feature (the scalar path still autovectorizes under
+  `+simd128`).
+- **Breaking (Rust API):** `TjHandle::new()` now initialises `TJPARAM_QUALITY`
+  to `-1` and `TJPARAM_SUBSAMP` to `TJSAMP_UNKNOWN` (unset), exactly as
+  upstream TurboJPEG does, and every lossy compress path — native and C ABI —
+  refuses with upstream's "must be specified" error until the caller supplies
+  them (P4-155, #539). Code that relied on the old silent 75 / 4:2:0 defaults
+  must set both explicitly; a lossless compress consults neither. `tj3Get` on
+  a fresh handle reports the unset values.
+- **Breaking (Rust API):** `ScalingFactor`'s fields are private and its only
+  constructor is the fallible `ScalingFactor::try_new(num, denom) ->
+  Result<ScalingFactor>` (P4-139 criterion 4, #478). It accepts exactly the
+  sixteen factors upstream's `tj3SetScalingFactor` accepts — the entries of
+  the new `ScalingFactor::SUPPORTED` table, matched field by field, so `4/8`
+  is refused although it equals `1/2` — and refuses everything else, zero
+  denominators included, with `JpegError::Unsupported`. `block_size()` and
+  `scale_dim()` therefore no longer panic on any value a caller can build: a
+  `{ num: 1, denom: 0 }` used to reach an `assert!`, and `scale_dim` now
+  reports 0 instead of wrapping when the scaled size does not fit `usize`.
+  `ScalingFactor::new` is removed rather than deprecated — it could not be
+  both infallible and correct. Migration:
+  - `ScalingFactor::new(n, d)` / `ScalingFactor { num: n, denom: d }` →
+    `ScalingFactor::try_new(n, d)?` (or an entry of `ScalingFactor::SUPPORTED`);
+  - `sf.num` / `sf.denom` → `sf.num()` / `sf.denom()`;
+  - a factor not in lowest terms (`4/8`, `2/8`, `16/8`) → the supported factor
+    of equal value, found the way `tjdecomp -scale` finds it
+    (`tjdecomp.c:233-241`): refuse a zero `num` or `denom` first — otherwise
+    `0/0` matches every entry — then compare
+    `u64::from(num) * u64::from(sf.denom()) == u64::from(sf.num()) * u64::from(denom)`
+    over `ScalingFactor::SUPPORTED`. Such factors used to decode like their reduced form; anything else outside
+    the table (`1/3`) used to produce an output size that disagreed with the
+    IDCT block size and with C.
+
+  `TjHandle::set_scaling_factor` now returns `try_new`'s
+  `JpegError::Unsupported` instead of `JpegError::CorruptData`.
+- **C ABI, error text:** `tj3SetScalingFactor` refuses every unsupported
+  factor — non-positive values included — with upstream's message under
+  this crate's `function:` prefix, `tj3SetScalingFactor: Unsupported scaling
+  factor` (upstream prints `tj3SetScalingFactor(): …`) (P4-139, #478). It used to
+  report `... corrupt data: unsupported scaling factor N/D`, or a
+  `non-positive ratio` message upstream has no equivalent of. The accepted set
+  is unchanged and is now checked against real TurboJPEG
+  (`capi_scaling_factor`).
+- `calc_output_dimensions(width, height, scale_num, scale_denom)` follows
+  `jpeg_core_output_dimensions` (`jdmaster.c`): it picks the smallest IDCT
+  block size `N` with `scale_num * 8 <= scale_denom * N` (16 if none) and
+  returns `ceil(dim * N / 8)` (P4-139, #478). It used to panic on
+  `scale_denom == 0` and to apply an unsupported ratio literally — `1/3` of
+  320 gave 107 where `djpeg -scale 1/3` gives 120. Every one of the sixteen
+  supported factors gives the same answer as before.
+
+### Added
+- `Decoder::output_width()`, the horizontal twin of the existing
+  `output_height()`: the column count a decode will actually emit, and the
+  space `set_crop`'s coordinates live in (P4-139, #478).
+- A pinned Ubuntu 24.04/OpenCV 4.6 replacement harness that proves OpenCV's
+  JPEG compression/decompression symbols bind to the Rust `libjpeg.so.8` and
+  runs system/Rust bidirectional cross-decodes.
+
+### Fixed
+- **Progressive scans keep their AC table selector** (#696): an AC scan whose
+  band ended below coefficient 63 declared `Ta = 0` whatever table coded it.
+  A custom `scan_script` that splits chroma bands, and a default progressive
+  transcode of a YCCK frame, produced streams this crate rejected and djpeg
+  decoded with damaged chroma. Arithmetic streams decoded correctly but
+  differed from cjpeg in that byte. Files written before this fix stay damaged.
+- **12-bit decode matches libjpeg at the image edge and in colour**
+  (`precision::decompress_12bit` and everything built on it: `TjHandle` and
+  `tj3Decompress12`, `jpeg12_read_scanlines`, `Decoder` on a 12-bit frame).
+  - The last chroma column or row of a subsampled frame whose width or height
+    is even but not a whole number of MCUs was blended with MCU padding
+    (P4-263, #693); 4:2:0 frames four pixels wide or narrower and 4:2:2
+    frames three or four pixels wide were filtered where libjpeg replicates.
+  - The source colour space is classified as libjpeg does (P4-264, #694): an
+    RGB-coded frame (`cjpeg -rgb`) is returned unconverted, where it used to
+    be colour-converted a second time, and a YCCK frame is converted to CMYK,
+    where it used to come back as YCCK.
+  - **Behaviour:** `Decoder` / `decompress`, and so the `image` adapter,
+    refuse a 12-bit frame of other than one or three components with
+    `Unsupported`; a CMYK or YCCK frame
+    used to come back as `Ok` with its pixels misread as RGB. Its samples are
+    available through `precision::decompress_12bit`.
+- `JpegCoefficients::quant_tables` and `EncoderConfig::quant_tables` were
+  documented as zigzag order; they have always been in natural (row-major)
+  order. Only the documentation changed.
+- **Breaking (behaviour): a short entropy-coded segment is refused, or decoded
+  as djpeg decodes it** (P4-254). When the data ended before the last MCU —
+  the stream stopped, or an EOI came early — the sequential Huffman decoders
+  read the missing bits as zeros.
+  - Strict decoding returned `Ok` with wrong samples (`Decoder`,
+    `decompress_12bit`, `decompress_raw_12`, `decompress_16bit`,
+    `decompress_lossless_arbitrary`, `read_coefficients`); only the 8-bit
+    fast path refused a stream with no EOI. It now returns
+    `JpegError::UnexpectedEof`.
+  - The entry points with no lenient form follow: `read_coefficients` and the
+    transforms on it, `TjHandle::decompress*` (so `tj3Decompress*`), and the
+    classic C ABI's `jpeg_start_decompress` (`JERR_INPUT_EOF`). Stock decodes
+    these with a warning instead (P4-258).
+  - Lenient decoding gave no warning when an EOI followed the cut, and left
+    zero samples where djpeg greys. It now reports
+    `DecodeWarning::TruncatedData` once and leaves the rest of the segment
+    mid-grey, byte-identical to djpeg; a restart marker resumes decoding.
+  - Complete streams decode `Ok` with no warning, with or without an EOI. The
+    old fast path could refuse one with no EOI whose last MCUs fit in its
+    final bytes.
+  - The fractional-chroma-sampling refusal (P4-36) now runs before entropy
+    decoding, as C's does, so it still wins over a short segment.
+- **Breaking (behaviour): a short segment in a progressive scan is refused,
+  or decoded as djpeg decodes it** (P4-255). P4-254's check now covers the
+  progressive Huffman decoders: `Decoder` (`decode_image` and `decode_raw`),
+  `ProgressiveDecoder` and `read_coefficients`. A progressive stream cut short
+  with an EOI after the cut used to decode `Ok` with no warning.
+  - Strict decoding returns `JpegError::UnexpectedEof`. `ProgressiveDecoder`
+    and `read_coefficients` are strict.
+  - Lenient decoding reports `DecodeWarning::TruncatedData` once and leaves
+    the rest of the segment as the earlier scans left it, up to the next
+    restart marker. With block smoothing on, as djpeg decodes, the output is
+    byte-identical to djpeg's: smoothing uses the coefficient bits from
+    before the final scan for the rows that scan never reached
+    (`last_good_iMCU_row`).
+- **`ProgressiveDecoder` misplaced blocks in subsampled images with partial
+  MCUs** (P4-259). Its non-interleaved scans walked the MCU-padded block grid
+  rather than the component's own blocks, so a 227×149 4:2:0 progressive
+  image decoded with 89% of its samples wrong. It now matches `Decoder` and
+  djpeg.
+- **YCbCr output** (`Decoder::set_output_colorspace(ColorSpace::YCbCr)`, also
+  `ScanlineDecoder`) of an 8-bit DCT frame is now libjpeg's `JCS_YCbCr` output
+  byte for byte, crops included: each component goes through the same
+  upsampler as RGB output, then the planes are interleaved unchanged (P4-244,
+  #683). It used to replicate chroma (4:2:2, 4:2:0 and 4:4:0 differed on most
+  chroma samples), panicked when chroma out-samples luma or Cr is sampled more
+  coarsely than Cb, returned wrong Cr for other Cb ≠ Cr layouts, and returned
+  RGB and CMYK/YCCK sources unconverted. Those sources are now refused with
+  `Unsupported`, as libjpeg refuses them (`JERR_CONVERSION_NOTIMPL`). The
+  output keeps the 3-byte `PixelFormat::Rgb` label; its samples are Y, Cb,
+  Cr. A `max_memory` budget now counts the upsampled chroma planes. 12-bit and
+  lossless frames still ignore the request (P4-246). The low-level
+  `decode::toggles::decode_with_colorspace_override` keeps its replicating
+  behaviour but returns `Unsupported` instead of panicking, and now also
+  refuses layouts whose luma is not a whole multiple of chroma.
+- The marker reader skips bytes that are not 0xFF before a marker, as
+  `next_marker` (`jdmarker.c`) does with its `JWRN_EXTRANEOUS_DATA` warning.
+  A JPEG with stray bytes between two segments decoded with `djpeg` and failed
+  here with `InvalidMarker` or `UnexpectedEof`; it now decodes pixel-identical
+  to `djpeg` (`tests/marker_stray_bytes.rs`). Recovery reports an aggregate
+  `DecodeWarning::ExtraneousData`; STOPONWARNING rejects it on native decode,
+  raw decode, and TurboJPEG header/full-image paths. **Source compatibility:**
+  exhaustive matches on `DecodeWarning` need an `ExtraneousData` arm; callers
+  constructing low-level `JpegMetadata` literals must initialize `extraneous_bytes`.
+- `precision::decompress_12bit` and `raw_data_12::decompress_raw_12` counted
+  MCUs in a `u16` (P4-251). A frame of more than 65,535 MCUs (2048×2048
+  12-bit greyscale) panicked with an overflow in debug builds; release builds
+  wrapped the count and misplaced restarts whose interval does not divide
+  65,536, decoding wrong samples with `Ok`. Both counters are now `u32`.
+- The crate-private AVX2 merged H2V2 colour-conversion wrapper now checks
+  both rows of each pair (it checked only the first) and falls back to the
+  scalar path otherwise (P4-191). Its only caller passes valid rows, it was
+  never public API, and the gap never shipped: published 0.8.0 exposed the
+  unchecked kernel more broadly, which the P4-135 row of
+  `docs/security/AFFECTED_VERSIONS.md` already covers.
+- **Breaking (behaviour): lossless restart intervals follow T.81 and
+  libjpeg** (P4-247 part 1, P4-121).
+  `precision::decompress_lossless_arbitrary` and `precision::decompress_16bit`
+  ignored them: they neither consumed the RSTn markers nor restarted
+  prediction, so a stream with restarts (`cjpeg -lossless 1 -restart 1`)
+  decoded wrong samples with `Ok`, or failed with an invalid Huffman code.
+  T.81 H.1.1 requires a lossless interval to be a whole number of MCU rows.
+  These decoders and `Decoder` now refuse any other with libjpeg's
+  `JERR_BAD_RESTART` text (`Decoder` returned `Ok` with wrong samples), and
+  the lossless encoder now returns that error instead of writing a stream
+  `djpeg` refuses, as `cjpeg` does. `tj3Compress8` at lossless precisions
+  2–7 passed `TJPARAM_RESTARTROWS` on as an MCU count; it now converts rows
+  to MCUs as `jcmaster.c` does.
+
+- **Breaking (behaviour): every TurboJPEG decompress publishes what
+  `setDecompParameters` publishes** (P4-199 #620, P4-200 #621, P4-203 #625).
+  `TjHandle::decompress` / `tj3Decompress8` published eight parameters and the
+  12/16-bit entry points three; all of them, and `decompress_header` /
+  `tj3DecompressHeader`, now publish the thirteen upstream writes
+  (`turbojpeg.c:514-536`) with the frame's values (the YUV decompressors
+  followed under P4-225, below), cross-validated against
+  stock TurboJPEG 3.2.0 (`crates/libjpeg-turbo-rs-capi/tests/capi_decomp_parameters.rs`).
+  Callers see: `TJPARAM_PROGRESSIVE`, `ARITHMETIC`, `LOSSLESS`, `LOSSLESSPSV`
+  and `LOSSLESSPT` set from the stream — `LOSSLESSPT` is the first scan's
+  `Al`, 1 for a default progressive script — so a compress that follows on the
+  same handle inherits them, as upstream's does; `JPEGWIDTH` / `JPEGHEIGHT`
+  are the SOF's, not the scaled or cropped output's; `PRECISION` is the SOF's
+  (12 for a 12-bit frame decoded to 8 bits, so routing on it picks
+  `tj3Decompress12`); `SUBSAMP` follows upstream's `getSubsamp`; an
+  unclassifiable colour space publishes `TJCS_DEFAULT` (-1) instead of YCbCr;
+  a fresh handle reports `JPEGWIDTH` = `JPEGHEIGHT` = -1 instead of 0. The
+  parameters and the ICC profile are published right after the header parse,
+  so a decode refused afterwards — by `TJPARAM_MAXPIXELS`, a crop, or corrupt
+  data — has published them, as upstream's has. `tj3Decompress8` no longer
+  overwrites the published `TJPARAM_COLORSPACE` with the caller's previous
+  value.
+- **Breaking (behaviour): `tj3Decompress12` / `tj3Decompress16` honour the
+  handle's limits** (P4-199, #620). `TJPARAM_MAXPIXELS`, `TJPARAM_MAXMEMORY`
+  and `TJPARAM_SCANLIMIT` did not reach `TjHandle::decompress_12bit` /
+  `decompress_16bit`, which decoded under `DecodeLimits::default()`; a 16-bit
+  lossless SOF of 65500 x 32000 was a 4 GB allocation any sane
+  `TJPARAM_MAXPIXELS` was meant to exclude. Both now refuse with
+  `JpegError::LimitExceeded`, as upstream's shared decompress body does.
+- **Breaking (behaviour): `tj3DecompressHeader` reads only the header**
+  (P4-142). `TjHandle::decompress_header` decoded the whole image and threw it
+  away. It now parses markers up to the first SOS and no further, like
+  `jpeg_read_header`: it succeeds on a stream whose entropy data is corrupt
+  or whose later scans are missing, reads a 16-bit lossless header (which the
+  8-bit decode it used to run refused), applies neither `TJPARAM_MAXPIXELS`
+  nor `TJPARAM_SCANLIMIT` (upstream's applies neither; the decompress that
+  follows does), and refuses — publishing nothing — a frame libjpeg refuses
+  inside `jpeg_read_header` (a dimension above 65,500, a lossy precision
+  other than 8 or 12), and, after publishing, one whose colour space
+  TurboJPEG cannot name, as upstream's does. Every decompress entry point
+  reads the header the same way first, so a stream over `TJPARAM_SCANLIMIT`
+  is now refused after publishing, as upstream's is.
+- **Breaking (behaviour): `tj3Decompress8` refuses a frame above 8 bits and a
+  two-component frame** (P4-226, #653). `TjHandle::decompress` /
+  `tj3Decompress8` downscaled a 12-bit frame and returned 0 where stock
+  TurboJPEG returns -1 ("Unsupported JPEG data precision 12"); it now refuses
+  every frame above 8 bits, lossy or lossless, after publishing, so a caller
+  reading `TJPARAM_PRECISION` routes to `tj3Decompress12` / `16`. A
+  two-component frame (libjpeg's `JCS_UNKNOWN`) now publishes `TJCS_DEFAULT`
+  as the P4-199 entry above said it did — it published YCbCr — so
+  `tj3DecompressHeader` refuses it ("Could not determine colorspace of JPEG
+  image") and every pixel decompress refuses it with "Unsupported color
+  conversion request", as stock 3.2.0 does. `Decoder` and `decompress()`
+  still downscale a 12-bit frame; only the TurboJPEG-shaped entry point
+  changed.
+- **Breaking (behaviour): `tj3DecompressToYUV8` / `tj3DecompressToYUVPlanes8`
+  publish the thirteen parameters and honour the handle's limits** (P4-225,
+  #652). They published nothing, so `tj3Get` after a YUV decompress returned
+  whatever the previous call left, and they decoded under the default limits,
+  ignoring `TJPARAM_SCANLIMIT` and `TJPARAM_MAXMEMORY`. Both now publish what
+  `setDecompParameters` writes (and the ICC profile) right after the header
+  read, then apply `TJPARAM_MAXPIXELS` ("Image is too large"), then decode
+  under `TJPARAM_SCANLIMIT` and `TJPARAM_MAXMEMORY`, cross-validated against
+  stock 3.2.0. A frame stock's YUV path cannot describe is refused with
+  stock's message: an unknown subsampling ("Could not determine subsampling
+  level of JPEG image"), a lossless frame ("Requested features are
+  incompatible"). `tj3DecompressToYUVPlanes8` now refuses a NULL
+  `dstPlanes[0]` at entry, before the header read, as upstream does. New
+  Rust API: `TjHandle::decompress_header_info` and
+  `TjHandle::decompress_to_yuv_planes`, which also applies
+  `TJPARAM_FASTDCT` (byte-exact against stock) and
+  `TJPARAM_STOPONWARNING`, which refuses a frame of more than
+  three components where the handle-free `yuv::decompress_to_yuv_planes`
+  returns four planes.
+- **Breaking (behaviour): `tj3Transform` applies the handle's limits and
+  output parameters** (P4-227, #655). It read none of them. It now refuses a
+  source over `TJPARAM_MAXPIXELS` ("tj3Transform(): Image is too large"),
+  over `TJPARAM_MAXMEMORY` ("Memory limit exceeded": the source's
+  coefficient arrays plus each transform's workspace, as stock counts them)
+  or with more scans than `TJPARAM_SCANLIMIT` ("Progressive JPEG image has
+  more than N scans") — the memory estimate also counts the markers
+  upstream saves for copying — and its output takes the handle's
+  `TJPARAM_PROGRESSIVE`, `TJPARAM_ARITHMETIC`, `TJPARAM_OPTIMIZE`,
+  `TJPARAM_RESTARTBLOCKS` and `TJPARAM_RESTARTROWS`, so a decompress that
+  published `PROGRESSIVE` = 1 on the same handle now makes the transform's
+  output progressive, as upstream's does. Byte-exact against stock 3.2.0.
+  Every transform's arguments are now validated before any output is
+  produced. `TransformOptions::perfect` follows
+  `jtransform_perfect_transform`: a 90- or 270-degree rotation needs only the
+  edge it moves to be whole iMCUs, and a grayscale output of a YCbCr source
+  uses an 8x8 iMCU; a one-component source whose SOF declares 2x2 (or any)
+  sampling is transformed and written as 1x1, as jpegtran does — it used to
+  keep the SOF's iMCU, so a non-perfect flip left a ragged block column
+  unmirrored and the output differed from jpegtran's; `-trim` on a grayscale
+  output of a YCbCr source uses the one-block iMCU too (it trimmed a 72-wide
+  4:2:0 frame to 64 where jpegtran keeps 72), so `-perfect` transforms jpegtran accepts are no longer
+  refused. `transform_jpeg_with_options` with `restart_interval` 0 no longer
+  copies the source's DRI into the output — its own documentation said 0
+  disables restart markers, and `jpegtran` (without `-restart`) and
+  `tj3Transform` both drop it, because `jpeg_copy_critical_parameters` does not
+  copy `restart_interval`. A crop region upstream refuses is reported as
+  "Invalid crop request" before any limit, and a crop whose `x` / `y` is not
+  a multiple of the destination iMCU is refused with upstream's "To crop this
+  JPEG image, x must be a multiple of …" — it used to be aligned down
+  silently. `TJPARAM_RESTARTBLOCKS` and `TJPARAM_RESTARTROWS` now clear each
+  other when set nonzero and refuse values outside 0-65535, as upstream's
+  `tj3Set` does, so `tj3Get` and every compress or transform see the
+  interval set last.
+- **Breaking (behaviour): crop regions follow jpegtran's rules** (P4-240,
+  #675). `TransformOptions::crop` with a `width` or `height` of 0 now runs to
+  the edge of the transformed image, as jpegtran's omitted `W` / `H` does; it
+  used to produce an empty or remainder-wide image. A region jpegtran refuses
+  — an origin outside the transformed image, or a region running past it —
+  is now `JpegError::InvalidCropRegion("Invalid crop request")` instead of
+  being clamped to the image; crop *expansion* (legal in jpegtran 3.2 for an
+  untransformed image) is still clamped, or refused with
+  `JpegError::Unsupported` when its origin lies outside the image (P4-173).
+  `tj3Transform` accepts a
+  zero `r.w` / `r.h` as "to the edge" (it returned -1), and
+  `tj3TransformBufSize` sizes that region as upstream does (it sized the
+  whole frame) and, like upstream's `getTransformedSpecs`, returns 0 with
+  upstream's message for a region it refuses. Byte-exact against `jpegtran -crop` and stock `tj3Transform`.
+- An allocator refusal during a decode is reported as
+  `JpegError::AllocationFailed` instead of aborting the process (P4-209,
+  #632). `decompress` / `Decoder::decode_image` allocated their destination
+  with `vec![0u8; size]`, sized by the SOF, so a large or hostile file on a
+  memory-constrained host ended in an uncatchable `SIGABRT`. That buffer and
+  every other full-plane or destination allocation under `src/decode/` —
+  component planes, the merged-upsample, 12-bit, lossless, CMYK/YCCK and
+  colourspace-override outputs, full-plane chroma upsampling, crop copies and
+  the block-smoothing DC snapshot — now go through the crate's fallible
+  allocator helpers. A successful decode is byte-identical. A 12-bit source
+  still decodes its samples through `api::precision`, which this change does
+  not cover. `tests/decode_alloc_gate.rs` with
+  `docs/decode_alloc_inventory.tsv` fails CI when a new infallible allocation
+  under `src/decode/` is not classified as bounded by something other than the
+  input.
+
+- **Breaking (behaviour): a cropping region past the scaled output decoded to a
+  degenerate image** (P4-197, #618). A region that used to decode (to zero or
+  clamped columns) now returns `JpegError::InvalidCropRegion`. `Decoder::set_crop_region(10, 1, 16, 2)` on an 8x8 image
+  tripped a `debug_assert!` in debug builds and in release returned `Ok` with
+  zero columns and the requested crop height silently dropped; any region
+  ending past the right or bottom edge was clamped. `Decoder::decode_image`,
+  `decode_image_into` and `output_buffer_size` now refuse a region with
+  `x + width` past `output_width()` or `y + height` past `output_height()`,
+  as `djpeg -crop` does, with the new
+  `JpegError::InvalidCropRegion { reason }` carrying upstream's message. The
+  left boundary still aligns down to the iMCU boundary, as
+  `jpeg_crop_scanline` does; a zero width is now refused as it refuses it
+  (it used to widen into the columns left of `x`), while a zero height stays
+  accepted; `decompress_cropped` still clamps, as documented.
+- **Breaking (behaviour): `TjHandle` and `tj3SetCroppingRegion` follow
+  TurboJPEG's cropping rules** (P4-197, #618). C callers see three return-code
+  changes: setting a region before a header is read now fails (-1), `w`/`h` = 0
+  now means "to the edge" (0, was -1), and `tj3Decompress12` with a stored
+  region now fails instead of ignoring it. `TjHandle::decompress` refuses a left boundary not divisible
+  by the scaled iMCU width (it was aligned down) and a region past the scaled
+  image (it was clamped), and a `width`/`height` of 0 now means "to the edge"
+  instead of an empty crop, and the subsampling a crop is checked against is
+  classified exactly as upstream's `getSubsamp` does. The new
+  `TjHandle::resolve_cropping_region` runs
+  upstream's set-time checks against the last header read; the C ABI's
+  `tj3SetCroppingRegion` uses it, so it now refuses before a header has been
+  read, for a lossless frame, off the iMCU grid and past the scaled image —
+  each with stock TurboJPEG's `tj3GetErrorStr` text — and accepts the zero
+  width/height it used to refuse. `TjHandle::decompress` also refuses a
+  decode that would not match the region — upstream's "Unexplained mismatch"
+  errors — where it used to return a wider image than a C caller's buffer;
+  `decompress_12bit` / `decompress_16bit`, which cannot crop yet (P4-219),
+  refuse a stored region instead of ignoring it. `TjHandle::decompress_header`
+  ignores the cropping region, as `tj3DecompressHeader` does.
+- **Security — a custom scan script could write past the stack from safe
+  Rust on x86_64** (P4-192, #610). `Encoder::scan_script` stored the script
+  verbatim; an AC band with `se > 63` reached an unchecked SSE2 kernel that
+  wrote past two `[u16; 64]` stack arrays and the encode returned `Ok` (other
+  architectures panicked instead). Scripts are now checked before any
+  encoding work by the rules C's `validate_script` applies to a progressive
+  script, and a refused script returns the new
+  `JpegError::InvalidScanScript { entry, reason }` on every architecture.
+  Affects 0.4.0 through 0.8.0 on x86_64 with the default `simd` feature
+  (the SSE2 kernel first shipped in 0.4.0).
+- **Custom scan scripts with single-component DC scans encoded blocks in the
+  wrong order** (P4-211). A non-interleaved DC scan walked the frame's MCU grid
+  instead of the component's own block grid, and every DC scan wrote both DC
+  table slots even when one was unused. Output from such a script now matches
+  `cjpeg -scans` byte for byte; the built-in scripts are unaffected.
+- **Packaging:** `libjpeg-turbo-rs-capi` and `libjpeg-turbo-rs-image` now
+  ship their licence files and IJG attribution; the root crate no longer ships
+  repository tooling or the reference submodule's READMEs (P4-217).
+- `Encoder::encode` validates the caller's pixel buffer against
+  `width x height x bytes_per_pixel` **before** it rearranges it (P4-139,
+  #478). `bottom_up`, `fancy_downsampling` and `grayscale_from_color` each
+  walk every row of the input, and they ran ahead of the per-mode size check —
+  so a short buffer panicked with a slice-range error where the encoder's own
+  `BufferTooSmall` was the documented answer. The check lives inside those
+  three steps rather than at the top of `encode`, so an encode that rearranges
+  nothing never reaches it and every error it used to report still comes first:
+  a zero or over-65535 dimension reports `CorruptData`, an out-of-range
+  `lossless_predictor` or an unsupported `smoothing_factor` combination reports
+  `Unsupported`. On the three rearranging paths a short buffer now reports
+  `BufferTooSmall` instead of one of those, because there it previously
+  reported nothing — the step panicked.
+- The YUV conversion entry points refuse a source geometry whose pixel span is
+  not representable (P4-139, #478). `validate_pixel_buffer` sized
+  `width x height x bytes_per_pixel` unchecked and used it as the sole bound on
+  the caller's buffer, so a wrapped expectation compared *below* the caller's
+  length: at `(usize::MAX / 4 + 1)` by `4` it wraps to exactly 0 and an empty
+  buffer passed the check that exists to reject it. The packed-plane totals in
+  `decode_yuv` and `compress_from_yuv` are summed with checked addition for the
+  same reason.
+- `yuv_plane_width` / `yuv_plane_height` compute a chroma plane as
+  `padded / factor` instead of `padded * 8 / (factor * 8)` (P4-139, #478). The
+  `* 8` was an algebraic no-op whose only effect was that it could wrap, and
+  wrap downward: at 4:2:0 a width of `2^62 + 2` reported a chroma width of 1
+  instead of `2^60 + 1`.
+- `StreamingDecoder::crop_scanline` measures its bounds and its iMCU alignment
+  in **output** (post-scale) space, which is what the crop it sets consumes
+  (P4-139, #478). It used the unscaled `header.width` and a hard-coded block
+  size of 8; at 1/1 the two agree, but an upscaled decode aligned the crop to
+  the wrong grid and compared the origin against the wrong edge.
+- `StreamingDecoder::crop_scanline` refuses a crop origin past the right edge
+  and an `xoffset + width` that is not representable, instead of computing
+  `image_width - aligned_xoffset` on values it had not checked (P4-139, #478).
+  Both wrapped in release; in debug they panicked. A window that merely *ends*
+  past the right edge is still clamped to the image, unchanged.
+- `ScanlineDecoder`'s horizontal crop performs its `x + width <= image_width`
+  bounds check with checked addition (P4-139, #478). The unchecked sum wrapped,
+  and a wrapped sum compares *below* the image width — so a crop origin near
+  the top of the address space passed the guard that exists to reject it and
+  was then turned into an out-of-bounds row offset.
+- `compress_raw` and `compress_raw_12` refuse plane dimensions whose product is
+  not representable (P4-139, #478). Nothing caps caller-supplied plane
+  geometry, and the size check multiplied the two unchecked:
+  `(usize::MAX / 4 + 1) x 4` wraps to exactly 0, so an **empty** plane passed
+  the buffer check. A short-but-representable plane still reports
+  `BufferTooSmall` with the same numbers.
+- The TurboJPEG YUV entry points now size **one** plane for `TJSAMP_GRAY`,
+  matching `tj3YUVBufSize` and stock (P4-165). They sized three, because
+  `TJSAMP_GRAY` was mapped onto the 4:4:4 geometry — right for the luma plane's
+  dimensions, wrong for the plane count. A caller who allocated the documented
+  `tj3YUVBufSize(w, align, h, TJSAMP_GRAY)` bytes therefore had that buffer
+  overrun: `tj3EncodeYUV8` **wrote** a three-plane packed length into it, while
+  `tj3CompressFromYUV8` and `tj3DecodeYUV8` **read** roughly three times its
+  length; the `…Planes8` spellings of all three walked slots 1 and 2 of a plane
+  array upstream lets the caller size at one element. `tj3CompressFromYUV*8`
+  also emitted a three-component JPEG for a grayscale request, with the chroma
+  invented from whatever followed the caller's buffer. The decompress
+  direction (`tj3DecompressToYUV*8`) was already correct and is now pinned.
+  Cross-validated line for line against real TurboJPEG over five geometries
+  including odd dimensions and `align > 1`.
+- Classic source-manager setup and stdio semantics now match stock libjpeg
+  (P4-109, #469), trace-compared verbatim: `jpeg_mem_src` refuses NULL/empty
+  input with `JERR_INPUT_EMPTY` and a manager it did not install with
+  `JERR_BUFFER_SIZE` (including stdio↔mem cross-installs); `jpeg_stdio_src`
+  reads through the caller's `FILE *` with chunked C-ABI `fread` instead of
+  slurping a duplicated fd, so pre-positioned streams (fseek or fgetc),
+  post-decode resting position with trailing bytes (djpeg-style concatenated
+  streams), empty-file `JERR_INPUT_EMPTY`, the `JWRN_JPEG_EOF`-then-fake-EOI
+  dry-read path, and handle reuse across back-to-back JPEGs all behave as
+  stock's `jdatasrc.c` reader. The reader is platform-neutral C-ABI `fread`
+  (the old implementation's Unix-only fd handling is gone); the stock-trace
+  comparison itself runs on Unix, where a stock install is provisioned.
+- `jpeg_resync_to_restart` now survives suspension exactly as stock
+  (P4-97, #469): a genuinely suspending source manager is cross-validated
+  against stock over the whole decision table, and the extraneous-byte count
+  behind `JWRN_EXTRANEOUS_DATA` lives in per-decompressor state (upstream's
+  `cinfo->marker->discarded_bytes`), so a scan split by suspension reports
+  the full discarded span instead of only the bytes after the last refill.
+- The classic decompressor's state machine and finish lifecycle now match
+  stock libjpeg (P4-104/P4-106, #468), trace-compared verbatim: a direct
+  `jpeg_read_header` lands on `DSTATE_READY`; `jpeg_finish_decompress`
+  raises `JERR_TOO_LITTLE_DATA` on unread rows and `JERR_BAD_STATE` from a
+  non-started state or on a second finish, calls the source manager's
+  `term_source` exactly once, and resets to `DSTATE_START`; and
+  `jpeg_input_complete` answers from an EOI flag with upstream's
+  `eoi_reached` semantics — FALSE after a bare header parse or single-scan
+  startup, TRUE after a multi-scan startup, a tables-only parse, a
+  full-height `jpeg_skip_scanlines`, `jpeg_read_coefficients`,
+  `jpeg_finish_output`, or a successful finish, surviving finish/abort and
+  cleared at the next datastream's parse. `jpeg_read_header` now refuses
+  out-of-order calls (`JERR_BAD_STATE`, upstream's entry guard), and
+  `jpeg_start_output`/`jpeg_finish_output` refuse non-buffered states.
+  Pre-start `jpeg_consume_input` polls report `JPEG_REACHED_SOS`
+  indefinitely as upstream does; a bare pre-start drain loop no longer
+  terminates (the documented buffered idiom — start decompression first —
+  does). One recorded divergence: on multi-scan buffered-image streams the
+  eager decode reports input-complete after the first output pass where
+  stock walks the passes. `jpeg_finish_compress`'s missing-rows/bad-state
+  contract is differentially proven against stock in the same trace.
+- Nine SIMD wrapper functions whose safety contracts were comment-only now
+  enforce them in code (P4-135, #474): `avx2_idct_islow`, `sse2_idct_islow`
+  and the AVX2 FDCT+quantize composite check the CPU feature themselves and
+  fall back to the scalar reference instead of assuming "verified at
+  dispatch time"; the four `wasm_*_to_ycbcr_row` encode wrappers and
+  `neon_fancy_h2v2_row` validate slice lengths (`checked_mul`) instead of
+  documenting "Caller guarantees…"; and `wasm_fancy_upsample_h2v1` asserts
+  its bounds explicitly. A new unguarded parity test asserts that whichever
+  arm the executing host takes equals scalar, and the CPUID-masked no-AVX2
+  CI leg now runs the lib suite (`--lib`) so the fallback arms execute on a
+  CPU that genuinely lacks AVX2, not only the SIMD arms on one that has it.
+- Baseline `wasm32` builds (no `+simd128`) no longer emit SIMD128
+  instructions (P4-135 criterion 5 / P4-143, #474). Previously the wasm
+  backend compiled unconditionally and 13 pipeline call sites dispatched
+  to it regardless of the target feature, so a baseline module
+  carried 889 SIMD instructions and was rejected at validation by engines
+  without WebAssembly SIMD ("SIMD support is not enabled") — the scalar
+  fallback documented in the wasm crate's README never ran. Now the arch
+  backend modules are gated on the Cargo `simd` feature — wasm32
+  additionally on the `simd128` target feature — every call site states the
+  same predicate, and a new CI leg builds both wasm targets without the
+  repo's forced `+simd128` (denying warnings), covering the configuration
+  downstream consumers actually get. Consumers building baseline `wasm32`
+  from crates.io are affected; in-repo builds always forced `+simd128` and
+  are not.
+- The classic decode sequence (`jpeg_read_header` → `jpeg_start_decompress` →
+  `jpeg_read_scanlines`) now honors `cinfo->mem->max_memory_to_use` exactly as
+  upstream does (P4-14, #467): the budget applies to multi-scan streams
+  (progressive or non-interleaved sequential) and buffered-image mode, weighs
+  only the whole-image coefficient-array bytes, and refuses at
+  `jpeg_start_decompress` with `JERR_NO_BACKING_STORE` (51). Baseline
+  single-scan decodes outside buffered-image mode remain unbounded, matching
+  stock, and budgets above the coefficient bytes accept even where a
+  whole-pipeline estimate would not (`djpeg -maxmemory` parity,
+  cross-validated against stock libjpeg-turbo).
+- `jpeg_has_multiple_scans()` now reports upstream's definition —
+  `(comps_in_scan < num_components) || progressive_mode` — so non-interleaved
+  *sequential* streams (the `cjpeg -scans` shape) return TRUE; it previously
+  mirrored `progressive_mode` alone.
+- `jpeg_mem_dest`'s allocation-failure paths (initial buffer and mid-encode
+  growth) are now provably reachable and raise upstream's
+  `JERR_OUT_OF_MEMORY` case 10 (P4-120, #467), exercised by a test-only
+  fault-injection hook in the shim's allocation funnel.
+- The P4-13 progressive-suspension C oracle now discovers `cjpeg`/`djpeg` on
+  `PATH`, fails closed on tool/compile errors in CI, and runs as an explicit
+  provisioned Linux CI gate instead of reporting a soft-skipped pass.
+- Classic C-ABI documentation now distinguishes selected OpenCV/stock-tool
+  evidence from general drop-in readiness and tracks the newly audited
+  ABI/ownership/state/error/test-integrity gaps through P4-116.
+- Classic `jpeg_*` scanline compression now honors the public
+  `restart_interval` and `restart_in_rows` fields in baseline, optimized,
+  progressive, arithmetic, and lossless modes. The OpenCV replacement
+  harness structurally checks DRI/RST markers and produces a byte-identical
+  progressive JPEG to Ubuntu's libjpeg-turbo baseline.
+- Baseline classic scanline compression also honors `smoothing_factor`
+  without implicitly enabling optimized Huffman coding, matching
+  `cjpeg -smooth`.
+- `Decoder` grayscale output requests now match libjpeg-turbo for JCS_RGB
+  input and for legal streams whose component 0 requires upsampling, rather
+  than treating red as luma or rejecting the conversion.
+
+## [0.8.0] - 2026-07-28
+
+### Added
+- `decompress_from_reader_incremental`: bounded-input-memory decode
+  from any `Read` source — interleaved baseline JPEGs decode from a
+  sliding window (measured peak input storage: 195,985 bytes of
+  allocation capacity — window + header + 64 KiB staging buffer — on a
+  1.25 MB 1080p stream, independent of compressed size). Progressive,
+  non-interleaved and single-component/grayscale, arithmetic, lossless
+  and 12/16-bit streams fall back to buffering. The companion
+  `decompress_from_reader_incremental_instrumented` also returns the
+  measured peak. The C-ABI suspension core and the new reader now
+  share one marker-boundary scanner (`decode::boundary`) (#357).
+- One-call header probe `probe(&[u8]) -> Result<JpegInfo>` — dimensions,
+  coding mode, subsampling, colorspace, metadata presence, EXIF
+  orientation without decoding pixels (#386).
+- Chainable decoder configuration: 21 `with_*` counterparts of the
+  `Decoder` mutators — the 20 `set_*` methods plus `save_markers`
+  (#386).
+- `Image::as_bytes()` / `Image::into_vec()`; `Image` and the new
+  `JpegInfo` derive `Clone`/`PartialEq`/`Eq` (`SavedMarker` gains
+  `PartialEq`/`Eq`); `FrameHeader::width()/height()/dimensions()`
+  `usize` accessors (#386).
+- Crate-doc "Canonical API map" naming the entry point per task; the
+  legacy `compress_*` variants grouped as specialised entry points with
+  a stated deprecation intent (next semver-major) (#386).
+- EXIF orientation surface (#391): `Decoder::exif_orientation()` /
+  `ImageInfo::exif_orientation()` header probes,
+  `TransformOp::from_exif_orientation`, and pixel-domain
+  `Image::apply_orientation[_value]`.
+- `StreamingDecoder::skip_scanlines` now actually skips, C-clamp
+  semantics, byte-identical to `djpeg -skip` (#383).
+- User-facing `examples/` set with a curated index, plus an
+  `image`-bridge example (#388); `cargo check --examples` in CI.
+- docs.rs metadata + crate-level quickstart with asserting doctests
+  (#387); user-first README with badges and measured zune/C comparisons
+  (#385); `CONTRIBUTING.md`.
+- `fuzz_decompress_precision` target covering the 12/16-bit and
+  arbitrary-precision decoders (#382).
+- Windows CI leg building every workspace test target + the two
+  C-tool-free suites (#378); Miri CI job over the non-SIMD unit tests
+  (#389 phase 1); `publish-check` CI job (#380).
+- Regression test for #362 (duplicate report of #314, filed against
+  v0.6.3 after the v0.7.0 fix shipped; PR #379 confirmed no further
+  product change was needed).
+- This changelog; MSRV CI job (rustc 1.87 for the root and capi crates);
+  `cargo-deny` supply-chain gate (advisories/bans/licenses/sources) with
+  `deny.toml` policy; Dependabot for cargo + GitHub Actions; a README
+  for the capi crate (#390).
+
+### Changed
+- `Decoder` (and the wrappers embedding it) are now `Send`; the
+  `set_marker_processor` / `set_resync_strategy` callbacks require
+  `Send` (technically breaking for non-`Send` closures) (#384).
+- Crate-level `#![deny(unsafe_op_in_unsafe_fn)]`; encoder NEON/SSE2/
+  WASM-SIMD fast paths now honour the `simd` feature being disabled
+  (#389 phase 1).
+- Bridge crates are publishable (`version` + `path` deps); the `image`
+  bridge builds the codec with default features, restoring runtime
+  AVX2/NEON dispatch (#380, #381).
+- `bench_zune_matrix` calibration stabilized (median-of-3 estimate,
+  iteration floor, visible medians) (#376).
+- Clippy CI widened from `--lib` to `--workspace` (zero allowances) plus
+  `--workspace --all-targets` (three structural lints allowed in test
+  code only, tracked as P4-70); the `image`-bridge crate declares
+  `rust-version = "1.88"` (inherited from `image@0.25`) (#390).
+- The `image` bridge now depends on `image` with
+  `default-features = false` — it only uses the codec traits, and the
+  defaults pulled the whole format-codec set (including
+  `ravif`→`rav1e`, whose pinned `core2`/`paste` carry RUSTSEC
+  advisories) into every consumer's build graph. Consumers who relied
+  on the bridge transitively enabling image's default formats should
+  enable those features on their own `image` dependency (#390).
+
+### Security
+- Bumped `crossbeam-epoch` 0.9.18 → 0.9.20 in the dev/bench dependency
+  tree (RUSTSEC-2026-0204, invalid pointer dereference in a
+  `fmt::Pointer` impl), caught by the new `cargo-deny` gate (#390).
+
+### Fixed
+- `set_output_format(Grayscale)` on a colour (YCbCr) JPEG errored while
+  the equivalent `set_output_colorspace` route worked; it now decodes,
+  byte-identical to `djpeg -grayscale` (#386). The WASM bindings'
+  `decode_to(.., Grayscale)` inherits this: previously an error on
+  colour sources, now a 1-byte-per-pixel luma image. The override's gray arm
+  also panicked on legal streams whose component 0 is subsampled below
+  max — now a clean `Unsupported` (full conversion tracked as P4-72) —
+  and no longer doubles plane memory past a `set_max_memory` cap when
+  no crop shift is needed.
+- `examples/pillow_smoke/run.sh` ignored `CARGO_TARGET_DIR` and could
+  validate a stale in-repo shim (#386; the wider capi-test variant is
+  P4-73).
+- Grayscale decode to `Argb`/`Abgr` wrote the alpha byte in the wrong
+  slot (#369); 12-bit grayscale decode ignored the requested output
+  format (#394); `decompress_to(.., Cmyk)` panicked on non-CMYK sources
+  (P4-68).
+- 12/16-bit lossless point-transform validation: crafted `Al >=
+  precision` streams panicked in debug and mis-decoded in release; a
+  corrupt DHT DC category > 16 overflowed a shift (#382).
+- The `C Interop` CI job ran zero tests (substring filter) (#377); the
+  MSVC UCRT `snprintf` link failure blocked `cargo test --workspace` on
+  Windows (#378).
+
+## [0.7.0] - 2026-07-26
+
+### Added
+- RGB-direct (`JCS_RGB`) encode modes incl. progressive + arithmetic
+  combinations (#345, #346, #348).
+- Cross-platform golden tests pinning encoder output byte-stability
+  (#319, #337).
+
+### Fixed
+- 4:2:0 AVX2 encoder emitted non-dummy trailing-MCU column blocks for
+  `width % 16 in 1..=8` (#314); aarch64 DCT parity (#342).
+- CMYK encode dropped options and wrote a spurious JFIF marker (#313,
+  #339); progressive+arithmetic option combinations (#322).
+
+## [0.6.3] - 2026-07-25
+
+Fuzz-driven robustness batch spanning two months of scheduled
+fuzz-smoke findings.
+
+### Added
+- Real-world corpus decode/encode gates vs C libjpeg-turbo in CI
+  (P4-31, #307).
+- Arithmetic multi-scan support (SOF9, interleaved or not) (P4-24);
+  streaming `jpeg_consume_input` suspension core (P4-13 partial).
+
+### Fixed
+- Multi-scan non-interleaved baseline divergence (P4-22);
+  lenient-recovery parity with djpeg on invalid Huffman codes (P4-23);
+  IDCT i16-overflow parity with C SIMD (P4-19).
+- Scheduled fuzz findings: sparse-DQT-slot remap, category-16
+  coefficient rejection, fractional-chroma-ratio reject, SOS
+  component-id binding, lossless undifference wrap + `<< Al` scaling
+  (P4-34..38); 12-bit sampling-layout overflow (P4-30); block smoothing
+  read dummy padding blocks (P4-29); single-component h1v4 block order +
+  progressive AC-refine placement (P4-27/28); transform perf + marker
+  preservation (#308).
+
+## [0.6.2] - 2026-05-24
+
+C-ABI replacement-tier hardening: P4-2..P4-12 closed (default SONAME
+flip to `libjpeg.so.8` with staged loader symlinks, panic guards on all
+C entry points, pathological-lifecycle harness, x86_64 dispatch audit),
+thread-affinity contract (P4-16) and legacy-TJ migration matrix (P4-18)
+documented, cold-review gaps P4-13/14/17 filed, and the scheduled
+fuzz-smoke pipeline's repro-artifact workflow with C tools pinned to
+libjpeg-turbo 3.x.
+
+## [0.6.1] - 2026-05-06
+
+C-ABI hardening: classic `jpeglib.h` lifecycle/suspension harness
+(P3-5), ABI offset cross-checks extended to all six structs (P3-1),
+12-bit raw-data backend (P3-2), non-standard sampling + RGB565
+merged-upsample fixtures (P3-6). WASM crate v0.2.0 split out.
+
+## [0.6.0] - 2026-05-03
+
+First release with the full T1 (Rust crate) + T2 (TurboJPEG 3 cdylib)
++ T3 (classic libjpeg v8 cdylib) replacement surface: byte-exact stock
+djpeg/cjpeg/jpegtran parity, Pillow/libtiff integration, panic guards
+on all C entry points.
+
+[Unreleased]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.8.0...HEAD
+[0.9.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.6.3...v0.7.0
+[0.6.3]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/developer0hye/libjpeg-turbo-rs/releases/tag/v0.6.0

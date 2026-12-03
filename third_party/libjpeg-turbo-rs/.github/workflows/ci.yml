@@ -1,0 +1,1314 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # Also validate the #673 follow-up while it is stacked on #677.
+    branches: [main, fix/p4-236-nonstandard-sampling-modes]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --lib
+      # The user-facing examples are documentation (issue #388); keep
+      # them compiling.
+      - run: cargo check --locked --examples
+
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt -- --check
+
+  # Mutation-tests only the lines this PR changed. Fast, because
+  # `--in-diff` restricts the mutant set to the diff rather than the 3807
+  # mutants `src/encode/pipeline.rs` carries in total.
+  #
+  # Non-blocking: a surviving mutant is sometimes an equivalent mutant, which
+  # is a judgement call rather than a defect. Failing the build on it would
+  # train people to ignore the job. The output is there to be read at review
+  # time — untested new code, flagged when it is cheap to fix (#325).
+  mutants-in-diff:
+    name: Mutation test (changed lines)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+      # The encode cross-checks are the oracle that catches most encoder
+      # mutants. Without the C tools they skip, and a mutant only detectable by
+      # a byte-comparison against cjpeg reports as MISSED for the wrong reason.
+      - name: Install libjpeg-turbo 3.x from official release
+        run: |
+          ARCH=$(dpkg --print-architecture)
+          VERSION=3.1.4.1
+          curl -fL -o /tmp/ljt.deb \
+            "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${VERSION}/libjpeg-turbo-official_${VERSION}_${ARCH}.deb"
+          sudo apt-get update -qq
+          sudo apt-get install -y /tmp/ljt.deb
+          echo "/opt/libjpeg-turbo/bin" >> $GITHUB_PATH
+      # The release has to be asserted, not printed: a mutant that survives
+      # only because the oracle was a different libjpeg reports as MISSED for
+      # the same wrong reason a missing oracle does. Note what this check can
+      # and cannot do here — the job is `continue-on-error`, so a wrong oracle
+      # stops *this* job and still leaves CI green. It protects the mutation
+      # result's meaning, not the merge.
+      - name: Verify the oracle really is 3.1.4.1
+        run: |
+          /opt/libjpeg-turbo/bin/djpeg -version 2>&1 | tee /tmp/oracle-version.txt
+          grep -q "version 3.1.4.1" /tmp/oracle-version.txt
+      - name: Build the diff against the base branch
+        run: |
+          git diff "origin/${{ github.base_ref || 'main' }}"...HEAD > /tmp/pr.diff
+          wc -l /tmp/pr.diff
+      # Bounded on purpose. A large diff can produce hundreds of mutants, each
+      # rebuilding and re-running three test binaries, and the first PR to
+      # touch `compress_cmyk` blew straight through the 30-minute step limit —
+      # a job that times out reports "fail" and tells the reader nothing. So
+      # the work is capped at what fits, and whatever is skipped is announced
+      # rather than quietly dropped.
+      - name: Mutate only the changed lines
+        run: |
+          set -uo pipefail
+          TOTAL=$(cargo mutants --in-diff /tmp/pr.diff --list 2>/dev/null | wc -l)
+          echo "$TOTAL mutants in the changed lines"
+          # Each mutant costs a full rebuild — measured at ~3 minutes on a
+          # hosted runner — so the budget is about ten, not the ninety this
+          # first guessed at. Guessing wrong is why PR #348 still timed out
+          # after the bound was added.
+          BUDGET=10
+          SHARDS=$(( (TOTAL + BUDGET - 1) / BUDGET ))
+          if [ "$SHARDS" -lt 1 ]; then SHARDS=1; fi
+          if [ "$SHARDS" -gt 1 ]; then
+            echo "::warning::$TOTAL mutants exceed this job's budget; testing shard 0/$SHARDS (~$BUDGET) and skipping the other $(( TOTAL - TOTAL / SHARDS )). A clean result here does NOT mean the whole diff was checked."
+          fi
+          cargo mutants --in-diff /tmp/pr.diff --shard "0/$SHARDS" -j 4 --timeout 300 \
+            --cargo-test-arg --test --cargo-test-arg encode_pipeline_golden \
+            --cargo-test-arg --test --cargo-test-arg encode_option_matrix \
+            --cargo-test-arg --test --cargo-test-arg encode_input_validation \
+            --cargo-test-arg --test --cargo-test-arg regression_rgb_direct_options \
+            --cargo-test-arg --test --cargo-test-arg regression_cmyk_c_parity \
+            || true
+          echo "--- surviving mutants (review these) ---"
+          cat mutants.out/missed.txt 2>/dev/null || echo "(none)"
+        timeout-minutes: 45
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # --all-targets compiles test binaries that include_bytes!
+          # fixtures out of references/libjpeg-turbo (e.g. testorig.jpg).
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Library and bin code: zero allowances.
+      - run: cargo clippy --locked --workspace -- -D warnings
+      # Tests/benches/examples too (issue #390). Three structural lints are
+      # allowed in test code only — the sites are enumerated in
+      # docs/last_mile/phase4.md P4-70; do not grow the list.
+      - run: >
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          -A clippy::needless_range_loop
+          -A clippy::too_many_arguments
+          -A clippy::type_complexity
+
+  # The unattended issue loop drives development itself, so a syntax error or a
+  # broken transcript reader in it stalls work silently rather than failing a
+  # build. Both checks are seconds long.
+  scripts:
+    name: Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash -n scripts/issue_loop.sh
+      # P4-130's currency check runs weekly from upstream-currency.yml, where a
+      # syntax error would surface as a red scheduled job nobody is watching.
+      - run: bash -n scripts/check_oracle_currency.sh
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_issue_loop_watch.py'
+      # P4-133's A/B summariser is what turns a perf run into the numbers
+      # README and experiments/encode.tsv quote; a parser that dropped a case
+      # would put an unmeasured claim back.
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_perf_ab_summary.py'
+
+  # downstream-bench.yml is dispatch-only, so nothing else compiles its
+  # consumer against a PR's crate: P4-139 removed `ScalingFactor::new` and the
+  # first dispatch after it failed with E0599 on both runners. This runs the
+  # consumer's fmt, clippy -D warnings and unit tests against this checkout,
+  # without benchmarking.
+  downstream-consumer:
+    name: Downstream consumer check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # run.sh refuses to start without the testimages corpus.
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: bash experiments/downstream/run.sh --check
+
+  # Proves each declared `rust-version` actually compiles (issue #390).
+  # A single workspace-wide 1.87 check is impossible: the image-bridge
+  # crate inherits image@0.25's rustc 1.88 floor, so it declares
+  # rust-version 1.88 and gets its own pinned leg (codex P2: checking it
+  # only on latest stable would let post-1.88 APIs slip past CI).
+  msrv:
+    name: MSRV (1.87 root/capi, 1.88 image bridge)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.87"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +1.87 check --locked -p libjpeg-turbo-rs --all-features
+      - run: cargo +1.87 check --locked -p libjpeg-turbo-rs --no-default-features
+      - run: cargo +1.87 check --locked -p libjpeg-turbo-rs-capi
+      - run: cargo +1.88 check --locked -p libjpeg-turbo-rs-image
+
+  # Supply-chain gate (issue #390): advisories, licenses, duplicate majors,
+  # untrusted sources. Policy lives in deny.toml. `--workspace` because the
+  # root manifest is itself a package — without it cargo-deny roots the
+  # graph at `libjpeg-turbo-rs` only and skips violations introduced
+  # solely through the capi/image/wasm members (codex P2).
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+          arguments: --all-features --workspace --locked
+
+  no-std:
+    name: no_std + alloc build (thumbv7em-none-eabihf)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+      - uses: Swatinem/rust-cache@v2
+      # Bare-metal target: proves the core codec links without std,
+      # not merely that it compiles on a std-capable host (issue #356).
+      - name: Build core codec without std
+        run: cargo build --locked --lib --no-default-features --target thumbv7em-none-eabihf
+      - name: Build without std but with SIMD feature
+        run: cargo build --locked --lib --no-default-features --features simd --target thumbv7em-none-eabihf
+      # The default (std) build must be unaffected.
+      - name: Default features still build
+        run: cargo build --locked --lib
+
+  publish-check:
+    # Issue #380: the image/wasm bridge crates shipped with path-only
+    # dependencies on the root crate and could not be published — the
+    # `image`-bridge adoption channel simply did not exist on crates.io.
+    # Two gates, because modern cargo (>=1.90) only WARNS on a missing
+    # `version` key and infers one at package time:
+    # 1. an explicit manifest assertion that every intra-workspace `path`
+    #    dependency in crates/*/Cargo.toml carries a `version` key;
+    # 2. `cargo package --no-verify` for each publishable member
+    #    (--no-verify because the workspace version may not be on
+    #    crates.io yet — this gates manifest shape, not registry state).
+    name: Publish check (manifest + cargo package)
+    runs-on: ubuntu-latest
+    needs: [check]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Intra-workspace path deps must carry a version key
+        # Parsed as TOML (not grepped) so table-syntax deps
+        # ([dependencies.foo] with path/version on separate lines) are
+        # judged correctly. Dev-dependencies are exempt: cargo strips
+        # versionless path dev-deps at publish time.
+        run: |
+          python3 - <<'EOF'
+          import glob, sys, tomllib
+          bad = 0
+          for manifest in glob.glob("crates/*/Cargo.toml"):
+              with open(manifest, "rb") as fh:
+                  data = tomllib.load(fh)
+              for section in ("dependencies", "build-dependencies"):
+                  for name, spec in (data.get(section) or {}).items():
+                      if isinstance(spec, dict) and "path" in spec and "version" not in spec:
+                          print(f"::error file={manifest}::{section}.{name} has a path dependency without a version key (issue #380)")
+                          bad = 1
+          sys.exit(bad)
+          EOF
+      - name: cargo package every publishable member
+        # --exclude-lockfile as well as --no-verify: lockfile generation
+        # resolves the packaged `version = "0.8.0"` deps against
+        # crates.io, which fails whenever the workspace version is ahead
+        # of the published one (the normal state between releases).
+        run: |
+          set -euo pipefail
+          for crate in libjpeg-turbo-rs libjpeg-turbo-rs-capi libjpeg-turbo-rs-image libjpeg-turbo-rs-wasm; do
+            echo "::group::$crate"
+            cargo package --locked --no-verify --exclude-lockfile -p "$crate"
+            echo "::endgroup::"
+          done
+      - name: Bridge feature wiring (isolated resolution, issue #381)
+        # Must be `-p`: whole-workspace builds unify the root crate's
+        # default `std` feature and would mask a bridge manifest that
+        # drops it. `-p` resolves features exactly like a crates.io
+        # consumer of the bridge does. Only that test here: the bridge's
+        # trait suite cross-checks against `djpeg`, which this job does not
+        # install — it runs in Integration Tests, next to the pinned oracle.
+        run: cargo test --locked -p libjpeg-turbo-rs-image --test runtime_dispatch
+
+  miri:
+    # Issue #389: interpret the non-SIMD unit tests under Miri. The simd
+    # feature is off and simd:: module tests are skipped — Miri cannot
+    # emulate vendor intrinsics — so this checks exactly the safe-Rust +
+    # non-SIMD-unsafe surface (uninit-Vec patterns, BitWriter, parsing).
+    # -Zmiri-disable-isolation because fixture-reading tests stat files.
+    #
+    # P4-141 criterion 1 (#480): the `--lib` run reaches only what a
+    # `#[cfg(test)]` module can call, so the root crate's integration suites,
+    # the doctests, the allocator-refusal paths and *concurrent* one-time
+    # initialisation were interpreted by nothing — the two C-ABI suites below
+    # were the whole of the job's integration coverage. (The public API itself
+    # is not uncovered there —
+    # `progressive_output::tests::progressive_output_path_is_miri_covered` walks
+    # a `ProgressiveDecoder`; what it does not do is read the bytes. See
+    # `tests/miri_public_api.rs` for the delta, stated per surface.) The three
+    # `miri_*` suites and the `--doc` step below close that;
+    # `tests/miri_coverage_gate.rs` fails on every pull request if a step here
+    # stops naming one of them, because a suite that only compiles is
+    # indistinguishable from a suite that passes.
+    name: Miri (non-SIMD unit tests, public API, doctests)
+    runs-on: ubuntu-latest
+    needs: [check]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      # Quoted: a plain YAML scalar may not end in `:`; GitHub's parser
+      # tolerates it but strict YAML tooling (PyYAML, actionlint) rejects
+      # the whole file.
+      - run: "cargo miri test --locked --no-default-features --features std --lib -- --skip simd::"
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        timeout-minutes: 25
+      # P4-110: the create guards are a memory-safety fix whose claim is
+      # "no reference is ever formed over memory the caller did not
+      # allocate". Only Miri can check that — the suite allocates exactly
+      # the declared size, so an oversized borrow is a hard error rather
+      # than an accident that happens to land inside a canary. The two
+      # tests that spawn a process (C oracle, abort-in-child) carry
+      # `cfg_attr(miri, ignore)`.
+      #
+      # P4-132: `capi_thread_affinity` adds the classic decode sequence
+      # itself — create on one thread, `jpeg_mem_src` through
+      # `jpeg_destroy_decompress` on another, on a 1×1 fixture that stays
+      # off the SIMD kernels Miri cannot interpret. Its first draft read the
+      # private-state slot through the raw `cinfo` while the entry point
+      # held a `&mut` to the same struct; only Miri saw that. The tests that
+      # need the SIMD encoder or a spawned `djpeg` carry
+      # `cfg_attr(miri, ignore)`.
+      #
+      # Its own `env`/`timeout-minutes`: a step's settings belong to the step
+      # above them in YAML, so appending a bare `run` here would have silently
+      # taken both from the library run.
+      - run: >
+          cargo miri test --locked -p libjpeg-turbo-rs-capi
+          --test capi_create_abi_guards
+          --test capi_thread_affinity
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        timeout-minutes: 25
+      # P4-141 criterion 1: the public API, from outside the crate.
+      # `miri_public_api` walks each intermediate progressive reconstruction
+      # (P4-136), whose block writes go through the bounds-checked
+      # `ProgressiveDecoder::idct_block_into` (safe code since 2026-11-11; the
+      # one raw SIMD store is not compiled without `simd`, so Miri does not
+      # see it);
+      # reading the reconstruction back is a tripwire for a return to
+      # `set_len`-over-spare-capacity rather than a live uninit check, because
+      # today's destinations are initialised at allocation (see the suite's
+      # module documentation, which states the split). It also covers the
+      # grayscale branch of `output()`, which has no lib test, and drives the
+      # `BitWriter` arena across a reallocation and through its 0xFF-stuffing
+      # path (P4-138) — states a real encode reaches and the lib tests do not
+      # establish.
+      # `miri_alloc_failure` refuses allocations from a `#[global_allocator]`
+      # and asserts the object is still usable afterwards, which is the
+      # "post-allocation-failure state" the criterion names and which nothing
+      # could aim at a chosen site before.
+      - run: >
+          cargo miri test --locked --no-default-features --features std
+          --test miri_public_api
+          --test miri_alloc_failure
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        timeout-minutes: 25
+      # Concurrent one-time initialisation, in a process where it has not
+      # happened yet — which is why it is its own binary rather than a test in
+      # one of the two above: whichever test touches `std_huffman_tables`
+      # first would leave the others on the already-published fast path.
+      #
+      # `-Zmiri-many-seeds` is the mechanism, not a flourish: it re-runs the
+      # test under different interleavings, so the `compare_exchange` loser
+      # branch is searched instead of hoped for (instrumented and counted on
+      # macOS aarch64: 5 traversals on the default seed, 40 across these
+      # eight; the exact figures are scheduler-dependent, the point is that
+      # the branch is reached).
+      - run: >
+          cargo miri test --locked --no-default-features --features std
+          --test miri_once_init
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..8
+        timeout-minutes: 25
+      # The doctests, which `cargo miri test --lib` does not build. All seven
+      # of this crate's doctests compile under `--no-default-features
+      # --features std`, so this is the whole set rather than a subset.
+      - run: "cargo miri test --locked --no-default-features --features std --doc"
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        timeout-minutes: 25
+
+  test-lib:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --lib
+
+  test-integration:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: [check, test-lib]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install libjpeg-turbo 3.1.4.1 from official release (matches the macOS legs' pinned build; apt ships 2.1.x lacking -lossless/-precision/SOF3)
+        run: |
+          ARCH=$(dpkg --print-architecture)
+          VERSION=3.1.4.1
+          curl -fL -o /tmp/ljt.deb \
+            "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${VERSION}/libjpeg-turbo-official_${VERSION}_${ARCH}.deb"
+          sudo apt-get install -y /tmp/ljt.deb
+          echo "/opt/libjpeg-turbo/bin" >> $GITHUB_PATH
+      # By absolute path and asserted, not by PATH and printed. The old shape
+      # ran `djpeg -version` after prepending the install to PATH: which djpeg
+      # answered was decided by lookup order, and the output was read by
+      # nobody, so this leg would have run green against any 3.x on the runner
+      # — including the one the *other* leg is supposed to be the only place
+      # for.
+      - name: Verify the oracle really is 3.1.4.1
+        run: |
+          /opt/libjpeg-turbo/bin/djpeg -version 2>&1 | tee /tmp/oracle-version.txt
+          grep -q "version 3.1.4.1" /tmp/oracle-version.txt
+          /opt/libjpeg-turbo/bin/cjpeg -version 2>&1 | grep -q "version 3.1.4.1"
+          /opt/libjpeg-turbo/bin/jpegtran -version 2>&1 | grep -q "version 3.1.4.1"
+      - run: cargo test --locked --tests
+        timeout-minutes: 30
+      # The `image` bridge's whole suite — unit tests, doctests, example
+      # builds and the trait tests that compare with `djpeg` (#637) —
+      # isolated with `-p` for the same feature-unification reason as the
+      # publish check, and here because this job is the one with the pinned
+      # oracle installed.
+      - name: image bridge (traits, metadata, limits, djpeg)
+        run: cargo test --locked -p libjpeg-turbo-rs-image
+      # P4-82/P4-83 live in the non-default C-ABI workspace member, so the
+      # root-only command above does not select their stock-cjpeg matrix. Run
+      # the complete fast binary so a renamed/deleted test cannot pass as a
+      # zero-test positional-filter match (P4-61).
+      - name: Classic C-ABI scanline option parity
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_jpeglib_encode -- --nocapture
+      # P4-139's span guards, named explicitly as an early, focused failure
+      # signal. Every capi suite — this one included — also executes in the
+      # complete P4-175 inventory step later in this job, so a suite nothing
+      # names no longer reports green forever (the failure mode the P4-81
+      # note below records from experience).
+      - name: Classic C-ABI span overflow guards (P4-139)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_span_overflow_guards
+          --test norealloc_buffer_capacity
+          --test yuv_packed_length_overflow -- --nocapture
+      # P4-146's error-message gates, plus the error-code cross-check they
+      # extend. `capi_classic_error_codes` was never named here either — it
+      # compiled on every PR and executed on none, which is precisely how it
+      # reported "18 codes verified" through the entire period when all 18
+      # rendered as "bogus message code".
+      - name: Classic C-ABI error codes and message rendering (P4-146)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_classic_error_codes
+          --test capi_error_message_rendering
+          --test capi_output_message
+          --test capi_max_memory_budget -- --nocapture
+      # The C-ABI crate's OWN unit tests, on the stable toolchain.
+      #
+      # `cargo test --lib` in the Unit Tests job selects the default workspace
+      # member only — the root crate — so these 24 tests do not run there.
+      # They are not uncovered: `sanitizers.yml` runs `cargo test --workspace
+      # --lib` under ASan and UBSan on every PR. What this adds is a stable,
+      # *uninstrumented* run, so a failure here is not confounded with
+      # sanitizer instrumentation and does not depend on that workflow.
+      #
+      # Includes P4-104's `every_state_constant_matches_upstream_jpegint_h`,
+      # which cross-checks all 15 `global_state` values against the pinned
+      # `jpegint.h` with exact accounting, so a 16th upstream state fails
+      # rather than passing unnoticed.
+      - name: C-ABI crate unit tests (stable, uninstrumented)
+        run: cargo test --locked -p libjpeg-turbo-rs-capi --lib
+      # P4-13/P4-17's documented suspension proof is also in the C-ABI
+      # workspace member. Its helper requires cjpeg/djpeg in CI and compilation
+      # or oracle failures are fatal, so this cannot report green after a skip.
+      - name: Classic C-ABI pathological lifecycle parity
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_classic_lifecycle_pathological
+          --test capi_suspended_body_cap -- --nocapture
+        env:
+          # This suite resolves its stock tools itself, and its search order
+          # reads /opt/homebrew and /usr before /opt/libjpeg-turbo. On this
+          # runner only the baseline install exists, so it landed on the right
+          # one by absence rather than by choice — and the same code on the
+          # 3.2.0 leg would have measured whatever else was present. Naming the
+          # prefix makes both legs say which release they mean; the lookup
+          # treats it as exclusive.
+          LIBJPEG_TURBO_PREFIX: /opt/libjpeg-turbo
+      # P4-81: the ELF symbol-version leg. This crate's tests are selected by
+      # name here, so a suite that is never named never runs -- which is exactly
+      # what happened to this one: it reported green on two full CI runs without
+      # executing, because nothing invoked it. It stages the library through
+      # scripts/install_capi.sh itself and asserts the relink happened, so a
+      # degraded install fails rather than skipping. Linux-only: GNU symbol
+      # versioning is an ELF feature.
+      - name: Classic C-ABI GNU symbol versions (P4-81)
+        run: |
+          set -o pipefail
+          cargo test --locked -p libjpeg-turbo-rs-capi \
+            --test capi_symbol_versions -- --nocapture 2>&1 | tee p481.log
+          # The ELF assertions are the point of this leg; a skip means they did
+          # not run and the nodes are unverified.
+          if grep -q '^SKIP' p481.log; then
+            echo "P4-81 symbol-version checks skipped in CI; this leg must run here" >&2
+            grep '^SKIP' p481.log >&2
+            exit 1
+          fi
+      # P4-108's destination canaries are differential: one C binary is linked
+      # against our cdylib and against a reference libjpeg, and the two
+      # contract reports must be byte-identical. Build the *pinned submodule*
+      # with WITH_JPEG8=1 so the oracle is the same v8 ABI the shim claims,
+      # rather than whatever libjpeg the runner image happens to ship.
+      - name: Build the pinned reference libjpeg-turbo at the v8 ABI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake nasm
+          cmake -S references/libjpeg-turbo -B /tmp/ljt8/build \
+            -DCMAKE_BUILD_TYPE=Release -DWITH_JPEG8=1 \
+            -DCMAKE_INSTALL_PREFIX=/tmp/ljt8/prefix
+          cmake --build /tmp/ljt8/build -j"$(nproc)"
+          cmake --install /tmp/ljt8/build
+          grep -Eq '^#define[[:space:]]+JPEG_LIB_VERSION[[:space:]]+80$' \
+            /tmp/ljt8/prefix/include/jconfig.h
+          # The ABI is not the release. This prefix is a *second* oracle in
+          # this job — the steps below point LIBJPEG_TURBO_PREFIX at it — so
+          # the release it serves is asserted here, exactly as the deb's is.
+          # docs/oracle_versions.tsv declares the submodule row as 3.2.0, and
+          # a submodule bump therefore has to come through this line rather
+          # than re-baselining the trace oracles silently (P4-130).
+          /tmp/ljt8/prefix/bin/djpeg -version 2>&1 | grep -q "version 3.2.0"
+      # Ubuntu also provides /dev/full, so the fflush/ferror scenario runs for
+      # real here instead of reporting itself unavailable as it does on macOS.
+      # P4-104's transition work. Named for the same reason as the suites
+      # above: this crate's tests are selected by name.
+      #
+      # Two of these compare their `(return code, global_state)` traces against
+      # `examples/consume_input_states_oracle.c` linked to a real C libjpeg,
+      # and skip silently without a development install. Pointing
+      # LIBJPEG_TURBO_PREFIX at the *pinned submodule* build above makes the
+      # oracle both mandatory and version-exact: the C the traces are compared
+      # against is the same source tree the citations in those tests quote,
+      # not whatever libjpeg the runner image ships. This step therefore has to
+      # follow that build.
+      # P4-110's create-time ABI guards, the last P0. The suite compares the
+      # shim's whole (code, parameters, canary, preserved-fields) behaviour
+      # against `examples/create_abi_guards_oracle.c` linked to the pinned
+      # reference built above, so the prefix is what makes the comparison
+      # mandatory rather than skippable.
+      # P4-145: the six compressing entry points honour TJPARAM_NOREALLOC.
+      # Named because this crate's tests are selected by name, and the whole
+      # assertion is pointer identity — a suite that never runs proves nothing
+      # about it.
+      # P4-147: the restart-marker cost ratio is `#[ignore]`d out of the
+      # default suite and run here **serially**. `cargo test` parallelises
+      # binaries and threads; a timing comparison under that is a coin flip,
+      # which is exactly how the old absolute bound produced a failure blaming
+      # a regression that had not happened.
+      #
+      # This covers `worker_b8_restart_bomb` only. Five absolute wall-clock
+      # assertions remain in the default suite —
+      # `worker_b8_huffman_bomb.rs:213`, `worker_b8_memory_bounds.rs:82,99`,
+      # `worker_b8_progressive_bomb.rs:188,234` — with the same contention
+      # failure mode. They are tracked as P4-152, not fixed here: P4-147 is
+      # scoped to the test that actually flaked, and each of the others needs
+      # its own answer to "what is the deterministic measure?".
+      - name: Timing ratios, serial (P4-147, P4-152)
+        run: >
+          cargo test --locked --release
+          --test worker_b8_restart_bomb
+          --test worker_b8_progressive_bomb
+          --test hard_case_x_byte_and_restart --
+          --include-ignored --test-threads=1
+        # Every timing assertion in the suite runs here and nowhere else, so a
+        # ratio is never taken while sibling test binaries compete for the same
+        # cores — a ratio cancels machine speed, but not contention.
+        #
+        # P4-147: the restart-marker cost ratio.
+        # P4-152: the progressive bomb's scan-loop scaling and scan-limit
+        # fail-fast ratios, plus `restart_bomb_4096_terminates_within_budget`,
+        # a 60 s liveness bound moved out of the parallel run.
+        #
+        # Sub-second once built, except the 4096² restart bomb. A generous cap
+        # that still fails promptly: the regression P4-147 guards is an
+        # `O(MCUs * RST)` scan over 65,536 restarts, which does not slow the
+        # decode — it hangs it, and without a cap the ratio assertion is never
+        # reached and the runner sits until the job limit.
+        timeout-minutes: 15
+
+      - name: TurboJPEG NOREALLOC ownership (P4-145)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test norealloc_all_entry_points
+          --test norealloc_buffer_capacity -- --nocapture
+        env:
+          # One of these compares the whole ownership trace against real
+          # TurboJPEG. It skips without a development install, and skipping is
+          # how the NULL-slot divergence survived the first version of this
+          # fix — every self-consistent assertion accepted it.
+          LIBJPEG_TURBO_PREFIX: /opt/libjpeg-turbo
+
+      - name: TurboJPEG compress precision rules (P4-150)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_compress_precision -- --nocapture
+        env:
+          # Which precisions upstream accepts is decided by libjpeg two calls
+          # below TurboJPEG, so the rule is invisible in the layer the entry
+          # point lives in. Reading that layer alone is what produced the bug;
+          # only the oracle comparison catches a repeat, and it skips without a
+          # development install.
+          LIBJPEG_TURBO_PREFIX: /opt/libjpeg-turbo
+
+      # P4-175: Cargo discovers every C-ABI test target, including new files,
+      # so nothing has to be named to run. The focused steps around it stay
+      # as earlier signals; --no-fail-fast reports every failing suite at once.
+      # `tests/oracle_version_pins.rs` requires this exact command, with both
+      # prefixes, on both oracle legs. Measured 2m21s on the PR that added it;
+      # the bound is sized from that, not guessed (P4-179).
+      - name: Complete C-ABI integration inventory (P4-175)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi --tests --features png --no-fail-fast
+        env:
+          LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
+          LIBJPEG_TURBO_REFERENCE_DIR: /tmp/ljt8/prefix
+        timeout-minutes: 15
+
+      - name: Classic C-ABI create guards (P4-110)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_create_abi_guards -- --nocapture
+        env:
+          LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
+
+      # P4-154 (#538): the data_precision matrix, stage + code + parm + exact
+      # output bytes, against the stock libjpeg the step above provisioned.
+      # Named explicitly for the standing reason: a suite nothing names never
+      # runs and reports green forever.
+      - name: Classic C-ABI data_precision gates (P4-154)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_classic_compress_precision -- --nocapture
+        env:
+          LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
+
+      - name: Classic C-ABI state transitions (P4-104)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_input_complete_contract
+          --test capi_consume_input_states
+          --test capi_preload_resume
+          --test capi_classic_lifecycle_state
+          --test capi_classic_source_mgr
+          --test capi_resync_suspend -- --nocapture
+        env:
+          # capi_classic_lifecycle_state is the P4-104/P4-106 (#468)
+          # differential trace — 17 lines compared verbatim against a stock
+          # libjpeg oracle. capi_classic_source_mgr (P4-109) and
+          # capi_resync_suspend (P4-97) are the #469 differential traces —
+          # source-manager setup/stdio semantics and suspending-source
+          # resync — compared the same way. Without the prefix all three
+          # soft-skip, which is exactly the vacuous green this step exists
+          # to prevent.
+          LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
+
+      - name: Classic destination ownership + stdio I/O parity (P4-108)
+        env:
+          LIBJPEG_TURBO_REFERENCE_DIR: /tmp/ljt8/prefix
+        run: |
+          set -o pipefail
+          cargo test --locked -p libjpeg-turbo-rs-capi \
+            --test capi_classic_dest_ownership -- --nocapture 2>&1 | tee p4108.log
+          # A missing reference build would silently drop the differential half
+          # of every case, so fail closed on any skip line.
+          if grep -q '^SKIP' p4108.log; then
+            echo "P4-108 canaries skipped in CI; the reference leg is required here" >&2
+            grep '^SKIP' p4108.log >&2
+            exit 1
+          fi
+          grep -q 'dev_full_available=1' p4108.log || {
+            echo "expected /dev/full to be exercised on ubuntu-latest" >&2
+            exit 1
+          }
+      # P4-125's guard, P4-126/P4-128's plane-dimension matrix, and their C
+      # oracles also live in the C-ABI workspace member, so `cargo test --tests`
+      # above does not select them. Name each binary in full rather than
+      # filtering, so a renamed or deleted test cannot report green as a
+      # zero-test match (P4-61). The oracles need the turbojpeg headers the
+      # install step above put in /opt/libjpeg-turbo; LIBJPEG_TURBO_PREFIX names
+      # that prefix exclusively and makes them mandatory, so a missing or
+      # TurboJPEG-2.x install fails this step instead of skipping it.
+      - name: TurboJPEG YUV component-count guard and C parity
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test yuv_four_component_guard
+          --test yuv_decompress_planes_component_guard
+          --test yuv_four_component_c_parity
+          --test yuv_plane_index_c_parity
+          --test yuv_validate_before_decode -- --nocapture
+        env:
+          LIBJPEG_TURBO_PREFIX: /opt/libjpeg-turbo
+
+  # P4-130 criterion 1: the same differential matrix, against current upstream
+  # stable. The job above is the behaviour-regression leg at 3.1.4.1 — the
+  # release the existing expectations were written against — and this is the
+  # current-parity leg. Two legs rather than one bumped pin, because a bump
+  # re-baselines every expectation at once: a divergence it papered over would
+  # be indistinguishable from a pass, and the whole point of a differential
+  # gate is that the two cases are distinguishable.
+  #
+  # The oracle is named by LIBJPEG_TURBO_PREFIX, not by PATH order. PATH cannot
+  # say it: `tests/helpers::c_tool_path` reads /opt/homebrew/bin first, so the
+  # ordering that works on a Linux runner silently does not on macOS, and a
+  # missing tool falls through to any other djpeg on the box. The prefix is
+  # exclusive — no tool under it means no tool, not a quiet fallback to the
+  # 3.1.4.1 install this job would otherwise be measuring while claiming 3.2.0.
+  #
+  # Versions live in docs/oracle_versions.tsv; tests/oracle_version_pins.rs
+  # fails if this pin is not declared there, or if a declared leg does not run.
+  test-integration-current-oracle:
+    name: Integration Tests (oracle 3.2.0)
+    runs-on: ubuntu-latest
+    needs: [check, test-lib]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install libjpeg-turbo 3.2.0 from official release
+        run: |
+          ARCH=$(dpkg --print-architecture)
+          VERSION=3.2.0
+          curl -fL -o /tmp/ljt320.deb \
+            "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${VERSION}/libjpeg-turbo-official_${VERSION}_${ARCH}.deb"
+          sudo apt-get install -y /tmp/ljt320.deb
+          # LIBJPEG_TURBO_PREFIX is what *selects* the oracle; PATH is here so
+          # that anything not going through the test helpers — a shell script, a
+          # future call site — reaches the same install rather than nothing.
+          # It cannot reintroduce ambiguity: 3.2.0 is the only libjpeg-turbo on
+          # this runner, so PATH and the prefix cannot disagree about a version.
+          echo "/opt/libjpeg-turbo/bin" >> $GITHUB_PATH
+      # The version this leg is named for has to be the version it runs. A deb
+      # that installed something else, or a prefix that resolved elsewhere,
+      # would otherwise produce a green "3.2.0" leg measuring 3.1.4.1.
+      #
+      # The headers and libraries are checked too, not just the tools: some
+      # suites compile a C oracle rather than shelling out to djpeg, and the
+      # prefix is exclusive for those as well (helpers::c_oracle::dev_prefixes).
+      # A prefix holding tools but no development files fails the run — which
+      # is the point, since the alternative was compiling against /usr's 2.1.x
+      # and calling the result a 3.2.0 comparison.
+      - name: Verify the oracle really is 3.2.0
+        run: |
+          /opt/libjpeg-turbo/bin/djpeg -version 2>&1 | tee /tmp/oracle-version.txt
+          grep -q "version 3.2.0" /tmp/oracle-version.txt
+          /opt/libjpeg-turbo/bin/cjpeg -version 2>&1 | grep -q "version 3.2.0"
+          /opt/libjpeg-turbo/bin/jpegtran -version 2>&1 | grep -q "version 3.2.0"
+          test -f /opt/libjpeg-turbo/include/jpeglib.h
+          test -f /opt/libjpeg-turbo/include/turbojpeg.h
+          ls /opt/libjpeg-turbo/lib64/libjpeg.* /opt/libjpeg-turbo/lib/libjpeg.* \
+             2>/dev/null | grep -q .
+          ls /opt/libjpeg-turbo/lib64/libturbojpeg.* /opt/libjpeg-turbo/lib/libturbojpeg.* \
+             2>/dev/null | grep -q .
+      - run: cargo test --locked --tests
+        env:
+          LIBJPEG_TURBO_PREFIX: /opt/libjpeg-turbo
+        timeout-minutes: 30
+
+      # The C-ABI crate's oracle suites, at the current-parity oracle.
+      #
+      # `cargo test --tests` above is the root crate, so without these steps
+      # this leg measured the root differential matrix and nothing of the
+      # classic-`jpeg_*` / TurboJPEG shim — the half of this repository whose
+      # whole contract is "what stock libjpeg does", and therefore the half
+      # with the most to say about a new upstream release.
+      #
+      # Which suites get a focused step here is not a judgement call maintained
+      # in prose: `tests/oracle_version_pins.rs` reads each baseline-leg suite's
+      # own source for a C-oracle marker and fails if one of them is missing
+      # from this job's focused selections. Not repeated as focused steps: the
+      # four capi steps the baseline leg runs alone — the span-overflow guards,
+      # the error-code and message-rendering gates, the crate's unit tests, the
+      # ELF symbol-version leg — and the self-contained suites riding inside the
+      # mixed steps above (capi_input_complete_contract, capi_suspended_body_cap,
+      # norealloc_buffer_capacity, yuv_packed_length_overflow and the three
+      # yuv_*_guard/validate suites). All of them compare against constants, our
+      # own generated files, or the pinned headers, so a focused second run at
+      # another upstream release would measure the same thing twice. They do
+      # still *execute* on this leg, inside the complete P4-175 inventory step
+      # below, which is what guarantees no suite is left unrun anywhere.
+      - name: C-ABI TurboJPEG and stock-tool oracles (3.2.0)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_jpeglib_encode
+          --test capi_classic_lifecycle_pathological
+          --test capi_compress_precision
+          --test norealloc_all_entry_points
+          --test yuv_four_component_c_parity
+          --test yuv_plane_index_c_parity -- --nocapture
+        env:
+          # Exclusive, as on every other oracle step: a suite that cannot find
+          # its tool under this prefix fails instead of falling back to some
+          # other djpeg and reporting a 3.2.0 result it did not measure.
+          LIBJPEG_TURBO_PREFIX: /opt/libjpeg-turbo
+
+      # The classic-ABI trace suites compile a C oracle and compare traces line
+      # by line, and they need the v8 ABI the shim claims. Upstream's official
+      # deb ships JPEG_LIB_VERSION 62, so the install above cannot serve them
+      # however current it is; only a WITH_JPEG8=1 build of the sources can.
+      #
+      # The baseline leg builds the *submodule* for this role, per
+      # docs/oracle_versions.tsv. This leg builds the tagged upstream release
+      # beside it, so the trace comparison follows current upstream stable the
+      # week it ships, while the submodule moves only through a change that
+      # re-audits every `j*.c:NNN` citation in this repository — the two were
+      # one beta apart until the submodule caught up on 2026-09-07, and they
+      # diverge again the next time upstream ships.
+      - name: Build libjpeg-turbo 3.2.0 at the v8 ABI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake nasm
+          git clone --depth 1 --branch 3.2.0 \
+            https://github.com/libjpeg-turbo/libjpeg-turbo.git /tmp/ljt320src
+          # A tag is a moveable name, and this grep catches exactly one way it
+          # can move: a tag repointed at a *different release* fails here
+          # instead of building an older tree under this label. It does not
+          # detect a tag repointed at a modified tree of the same release —
+          # that residual exposure is the one every oracle here carries, since
+          # the deb downloads are unverified too, and it is tracked as its own
+          # gap rather than solved for one step (P4-176).
+          grep -Eq '^set\(VERSION 3\.2\.0\)$' /tmp/ljt320src/CMakeLists.txt
+          cmake -S /tmp/ljt320src -B /tmp/ljt320v8/build \
+            -DCMAKE_BUILD_TYPE=Release -DWITH_JPEG8=1 \
+            -DCMAKE_INSTALL_PREFIX=/tmp/ljt320v8/prefix
+          cmake --build /tmp/ljt320v8/build -j"$(nproc)"
+          cmake --install /tmp/ljt320v8/build
+          grep -Eq '^#define[[:space:]]+JPEG_LIB_VERSION[[:space:]]+80$' \
+            /tmp/ljt320v8/prefix/include/jconfig.h
+          # The tag check above reads the source tree; this reads the binary
+          # the trace suites actually compare against. Both, because a build
+          # that installed into a stale prefix passes the first and fails this.
+          /tmp/ljt320v8/prefix/bin/djpeg -version 2>&1 | grep -q "version 3.2.0"
+        timeout-minutes: 20
+
+      - name: Classic C-ABI state, create and precision traces (3.2.0)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi
+          --test capi_create_abi_guards
+          --test capi_classic_compress_precision
+          --test capi_consume_input_states
+          --test capi_preload_resume
+          --test capi_classic_lifecycle_state
+          --test capi_classic_source_mgr
+          --test capi_resync_suspend -- --nocapture
+        env:
+          LIBJPEG_TURBO_PREFIX: /tmp/ljt320v8/prefix
+
+      # P4-175: the same complete inventory at the current-parity oracle —
+      # see the baseline leg's step for the rationale. Measured 3m51s on the
+      # PR that added it; the bound is sized from that (P4-179).
+      - name: Complete C-ABI integration inventory (P4-175)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi --tests --features png --no-fail-fast
+        env:
+          LIBJPEG_TURBO_PREFIX: /tmp/ljt320v8/prefix
+          LIBJPEG_TURBO_REFERENCE_DIR: /tmp/ljt320v8/prefix
+        timeout-minutes: 15
+
+      - name: Classic destination ownership + stdio I/O parity (3.2.0)
+        env:
+          LIBJPEG_TURBO_REFERENCE_DIR: /tmp/ljt320v8/prefix
+        run: |
+          set -o pipefail
+          cargo test --locked -p libjpeg-turbo-rs-capi \
+            --test capi_classic_dest_ownership -- --nocapture 2>&1 | tee p4108-320.log
+          # Same fail-closed rule as the baseline leg: a missing reference build
+          # drops the differential half of every case silently.
+          if grep -q '^SKIP' p4108-320.log; then
+            echo "P4-108 canaries skipped on the 3.2.0 leg; the reference build is required here" >&2
+            grep '^SKIP' p4108-320.log >&2
+            exit 1
+          fi
+          grep -q 'dev_full_available=1' p4108-320.log || {
+            echo "expected /dev/full to be exercised on ubuntu-latest" >&2
+            exit 1
+          }
+
+  test-cross-platform:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [check]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --lib
+
+  test-windows-workspace:
+    # Issue #378 / P4-62: no job built the integration or capi test
+    # targets on windows-msvc, so an MSVC-only link failure (the UCRT
+    # does not export `snprintf`; format_message.rs binds it as its
+    # printf oracle) shipped unseen and `cargo test --workspace` could
+    # not even BUILD on a Windows host. This job:
+    # 1. builds every workspace test target (`--no-run`), which is where
+    #    LNK2019 surfaces — the next Windows-only link break fails here;
+    # 2. runs the two suites the defect and its sibling live in, both
+    #    deliberately C-tool-free: the capi printf-expansion oracle and
+    #    the allocation budgets (whose gray_8x8 case measures 9 allocs
+    #    on Windows, pinned per-platform in the test).
+    # The full suite is NOT run here: the C cross-validation tests
+    # hard-fail in CI when djpeg/cjpeg are absent, and provisioning
+    # libjpeg-turbo tools on the Windows runner is its own project.
+    name: Workspace build + targeted tests (windows)
+    runs-on: windows-latest
+    needs: [check]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build every workspace test target
+        run: cargo test --locked --workspace --no-run
+        timeout-minutes: 30
+      # P4-276: an unfiltered `cargo test --workspace` builds the C-ABI
+      # library as a different unit from `-p libjpeg-turbo-rs-capi`, which
+      # every other capi step uses, so the cdylib lookup is exercised under
+      # both selections. The build above already paid for this one.
+      - name: C-ABI cdylib lookup under a workspace selection (P4-276)
+        # The name filter reaches every test binary and libtest exits 0 when
+        # nothing matches, so the step checks that the test actually ran:
+        # a renamed or moved test must turn this red, not quietly green.
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace -- outer_cargo_invocation_resolves_its_own_cdylib --exact 2>&1 | tee p4276.log
+          grep -q '^test outer_cargo_invocation_resolves_its_own_cdylib \.\.\. ok' p4276.log
+        timeout-minutes: 10
+      - name: Printf-expansion oracle (issue #378 fix)
+        run: cargo test --locked -p libjpeg-turbo-rs-capi --test format_message -- --nocapture
+        timeout-minutes: 10
+      - name: Allocation budgets (P4-62 sibling re-measure)
+        run: cargo test --locked -p libjpeg-turbo-rs --test alloc_budget_small_decode -- --nocapture
+        timeout-minutes: 10
+
+  capi-abi-checks:
+    # P2-3 / P2-4 / P2-5: per-platform C-ABI structural validation.
+    #
+    # Two structural cross-checks against the libjpeg-turbo submodule:
+    #
+    # 1. `abi_offsets` — compiles a C harness against the submodule's
+    #    `jpeglib.h` and asserts every const-asserted Rust offset
+    #    equals the C-side `offsetof` on the host (catches struct
+    #    layout drift in either direction).
+    # 2. `symbol_inventory` — parses upstream `jpeglib.h` and
+    #    `turbojpeg.h` for `EXTERN(...)` / `DLLEXPORT` declarations,
+    #    dlopens our cdylib, and asserts every declared symbol is
+    #    resolvable (catches drop-in surface drift). An explicit
+    #    allowlist enumerates intentionally-deferred legacy symbols.
+    #
+    # Running both on ubuntu-latest (Linux x86_64 LP64),
+    # macos-latest (aarch64 LP64), and windows-latest (x86_64 MSVC
+    # LLP64) covers the three ABI flavours downstream consumers
+    # care about. Each host probes its own ABI.
+    #
+    # Skip-with-reason on hosts where the gate trips (no cc on PATH,
+    # 32-bit host that the Rust assertion block doesn't pin yet) —
+    # those tests exit 0 with an `eprintln!("SKIP: ...")`.
+    name: CAPI ABI Checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [check]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: ABI offset cross-check (P2-4)
+        run: cargo test --locked -p libjpeg-turbo-rs-capi --release --test abi_offsets -- --nocapture
+        timeout-minutes: 10
+      - name: Symbol inventory diff (P2-5)
+        run: cargo test --locked -p libjpeg-turbo-rs-capi --release --test symbol_inventory -- --nocapture
+        timeout-minutes: 10
+      # P2-8 / P4-131: the artifact we ship, as opposed to the cdylib cargo
+      # emits. `install_layout` asserts the staged prefix — both SONAME
+      # chains, the binary's own identity, the `.pc` and CMake substitutions,
+      # the five headers — and `release_bundle` asserts that the release
+      # archive is that prefix and nothing else, which is the one-staging-path
+      # rule P4-131 and P4-124 share. Both are per-platform structural facts
+      # (DT_SONAME vs install_name vs an import library's DLL binding; `.so`
+      # vs `.dylib` vs `bin/jpeg8.dll` + `lib/jpeg.lib`), so they belong in
+      # this matrix rather than on Linux alone. The Windows leg runs the bash
+      # scripts under Git for Windows' bash and finds `dumpbin`/`lib.exe`
+      # through vswhere, the way rustc finds `link.exe` (P4-131).
+      #
+      # `install_layout` has existed since P2-8 and no workflow had ever named
+      # it, so the gate that closed P2-8 ran on no pull request. Named here
+      # for the reason the P4-81 step in Integration Tests records from
+      # experience: in this crate suites are selected by name, and one that
+      # nothing names never runs and reports green forever.
+      #
+      # `release_bundle` also runs `package_capi_release.sh --sbom`, which
+      # needs the generator release.yml's `native-artifacts` job installs;
+      # without it that test skips with a reason and the release's SBOM step
+      # is exercised only by a dispatch rehearsal. Same pin as release.yml —
+      # `sbom_generator_is_pinned_to_one_version_across_workflows` holds the
+      # two together, and `sbom_generator_is_installed_on_every_capi_abi_checks_leg`
+      # keeps this step unconditional, so the Windows bundle's SBOM path is
+      # checked on pull requests too.
+      - name: Install the SBOM generator (P4-131)
+        run: cargo install cargo-cyclonedx --locked --version 0.5.9
+      # `install_layout` asserts the identity of *both* staged libraries. On
+      # Linux the P4-81 relink bakes `libjpeg.so.8` into the binary and only
+      # `patchelf --set-soname` gives the libturbojpeg copy its own name;
+      # without the tool the script warns and stages both under the libjpeg
+      # SONAME, which is the bug the assertion exists to catch — so the leg
+      # installs it, as release.yml's `native-artifacts` does.
+      - name: Install patchelf (Linux SONAME patching)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y patchelf
+      - name: Shipped install layout and release bundle (P2-8, P4-131)
+        run: >
+          cargo test --locked -p libjpeg-turbo-rs-capi --release
+          --test install_layout
+          --test release_bundle -- --nocapture
+        timeout-minutes: 15
+
+  test-cross-encode:
+    name: C Interop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [test-integration]
+    env:
+      # Not PATH. `helpers::c_tool_path` reads /opt/homebrew/bin *before* PATH,
+      # so on this runner a PATH entry does not select an oracle — whatever
+      # homebrew happens to have installed wins. The prefix is exclusive, which
+      # is what makes this leg measure the build below and nothing else (#569).
+      LIBJPEG_TURBO_PREFIX: /tmp/ljt3141/prefix
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest  # aarch64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Built from a pinned tag, not `brew install jpeg-turbo`. Homebrew has no
+      # per-version formula, so that install measured whatever the packager
+      # shipped that week — a release named nowhere in this repository, free to
+      # move without a commit to review, on the one leg that runs for every
+      # pull request. It was 3.1.4.1 while these expectations were written, so
+      # this is the same measurement under a name; the aarch64 Full C Parity
+      # legs lost the identical shape for the identical reason (P4-130).
+      - name: Build libjpeg-turbo 3.1.4.1 from source
+        run: |
+          # No NASM: this is an arm64 host, where upstream's SIMD is NEON
+          # intrinsics compiled by the C compiler.
+          command -v cmake >/dev/null || brew install cmake
+          git clone --depth 1 --branch 3.1.4.1 https://github.com/libjpeg-turbo/libjpeg-turbo.git /tmp/ljt3141/src
+          cmake -S /tmp/ljt3141/src -B /tmp/ljt3141/build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/ljt3141/prefix
+          cmake --build /tmp/ljt3141/build -j$(sysctl -n hw.ncpu)
+          cmake --install /tmp/ljt3141/build
+          # PATH so that anything not going through the test helpers reaches
+          # the same install; LIBJPEG_TURBO_PREFIX above is what selects it.
+          echo "/tmp/ljt3141/prefix/bin" >> $GITHUB_PATH
+        timeout-minutes: 20
+      - name: Verify the oracle really is 3.1.4.1
+        run: |
+          /tmp/ljt3141/prefix/bin/djpeg -version 2>&1 | tee /tmp/oracle-version.txt
+          grep -q "version 3.1.4.1" /tmp/oracle-version.txt
+          /tmp/ljt3141/prefix/bin/cjpeg -version 2>&1 | grep -q "version 3.1.4.1"
+          /tmp/ljt3141/prefix/bin/jpegtran -version 2>&1 | grep -q "version 3.1.4.1"
+      # Full test run, deliberately unfiltered (issue #377, P4-61). The old
+      # `cargo test "cross_encode|cross_check" --tests` matched nothing:
+      # libtest's positional filter is a substring match against test NAMES
+      # (not a regex, not file names), and the tests inside the
+      # cross_check_*/cross_encode_* files have names like
+      # c_xval_decode_bgr_444 — so the job built every test binary and ran
+      # zero tests. Even the corrected multi-filter form
+      # (`-- cross_encode cross_check`) selects only 8 tests by name.
+      # This job's unique coverage is the C-tool environment: aarch64 macOS
+      # against a real 3.x toolchain, and it and its `-current-oracle` twin
+      # below are the only legs that run the whole suite there —
+      # full-c-parity.yml's arm64 legs share the
+      # environment but run four selected matrices, weekly. The former
+      # ubuntu-latest leg is gone: with apt's 2.1.x tools the suite cannot
+      # run (tests feed SOF3/12-bit streams to djpeg unconditionally), and
+      # installing the official 3.1.4.1 deb would make it an exact duplicate
+      # of the Integration Tests job.
+      - run: cargo test --locked --tests
+        timeout-minutes: 30
+
+  # The C Interop leg's `-current-oracle` twin (P4-130). Same runner, same
+  # job-level environment, same unfiltered `cargo test --tests`; the only thing
+  # that differs is the release under LIBJPEG_TURBO_PREFIX. The baseline and
+  # this twin are the only legs that run the whole root suite on macOS
+  # aarch64 for every pull request; until the pair existed that suite had
+  # been measured against 3.2.0 only weekly, by full-c-parity.yml's four
+  # selected matrices (Linux NEON has its own paired cross-arch.yml leg).
+  # Upstream ships no macOS package, which is why this is a second source
+  # build per pull request rather than a deb: the cost that kept the leg on
+  # the unpaired inventory, accepted here because the build is a
+  # NEON-intrinsics tree with no NASM step and takes a fraction of the suite
+  # it serves (56 s against 4 min 26 s on the baseline's last green run).
+  test-cross-encode-current-oracle:
+    name: C Interop (${{ matrix.os }}, oracle 3.2.0)
+    runs-on: ${{ matrix.os }}
+    needs: [test-integration]
+    env:
+      # Exclusive, like the baseline's: on this runner a PATH entry does not
+      # select an oracle at all (`helpers::c_tool_path` reads /opt/homebrew/bin
+      # before PATH), so this variable is the whole of what makes the leg
+      # measure the 3.2.0 build below and nothing else (#569).
+      LIBJPEG_TURBO_PREFIX: /tmp/ljt320/prefix
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest  # aarch64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build libjpeg-turbo 3.2.0 from source
+        run: |
+          # No NASM: this is an arm64 host, where upstream's SIMD is NEON
+          # intrinsics compiled by the C compiler.
+          command -v cmake >/dev/null || brew install cmake
+          git clone --depth 1 --branch 3.2.0 https://github.com/libjpeg-turbo/libjpeg-turbo.git /tmp/ljt320/src
+          cmake -S /tmp/ljt320/src -B /tmp/ljt320/build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/ljt320/prefix
+          cmake --build /tmp/ljt320/build -j$(sysctl -n hw.ncpu)
+          cmake --install /tmp/ljt320/build
+          # PATH so that anything not going through the test helpers reaches
+          # the same install; LIBJPEG_TURBO_PREFIX above is what selects it.
+          echo "/tmp/ljt320/prefix/bin" >> $GITHUB_PATH
+        timeout-minutes: 20
+      # Asserted at the prefix the suite resolves through, not printed: a tag
+      # that upstream repointed, or a build that installed elsewhere, would
+      # otherwise run this leg green under a release it was not measuring.
+      - name: Verify the oracle really is 3.2.0
+        run: |
+          /tmp/ljt320/prefix/bin/djpeg -version 2>&1 | tee /tmp/oracle-version.txt
+          grep -q "version 3.2.0" /tmp/oracle-version.txt
+          /tmp/ljt320/prefix/bin/cjpeg -version 2>&1 | grep -q "version 3.2.0"
+          /tmp/ljt320/prefix/bin/jpegtran -version 2>&1 | grep -q "version 3.2.0"
+      # The identical command to the baseline leg's, which is what
+      # `every_leg_pair_is_compared_and_a_twin_runs_what_its_baseline_runs`
+      # compares: the pair differs in the oracle release and in nothing else.
+      - run: cargo test --locked --tests
+        timeout-minutes: 30
+
+  test-corpus:
+    name: Corpus Test (C parity)
+    runs-on: ubuntu-latest
+    needs: [test-cross-encode]
+    env:
+      # Exclusive, like its twin's: with the prefix set, the corpus harness
+      # resolves its tools from here and nowhere else. Without it the harness
+      # falls back to lookup order, and a runner image that ever shipped its
+      # own djpeg ahead of /usr/local/bin would make the two legs differ in
+      # PATH and blame the difference on an upstream release (P4-130).
+      LIBJPEG_TURBO_PREFIX: /usr/local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build libjpeg-turbo 3.1.4.1 from source
+        run: |
+          sudo apt-get install -y cmake nasm
+          git clone --depth 1 --branch 3.1.4.1 https://github.com/libjpeg-turbo/libjpeg-turbo.git /tmp/ljt
+          cmake -S /tmp/ljt -B /tmp/ljt/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build /tmp/ljt/build -j$(nproc)
+          sudo cmake --install /tmp/ljt/build
+          echo "/usr/local/bin" >> $GITHUB_PATH
+      # A tag is a moveable name and /usr/local is a shared prefix, so the
+      # release this corpus is compared against is asserted rather than assumed
+      # (P4-130).
+      - name: Verify the oracle really is 3.1.4.1
+        run: |
+          /usr/local/bin/djpeg -version 2>&1 | tee /tmp/oracle-version.txt
+          grep -q "version 3.1.4.1" /tmp/oracle-version.txt
+          /usr/local/bin/cjpeg -version 2>&1 | grep -q "version 3.1.4.1"
+          /usr/local/bin/jpegtran -version 2>&1 | grep -q "version 3.1.4.1"
+      - name: Generate corpus
+        run: cargo run --locked --release --example generate_corpus
+        timeout-minutes: 15
+      - name: Run corpus test
+        run: |
+          if ! cargo run --locked --release --example corpus_test -- --corpus-dir tests/corpus/ > corpus-test.tsv 2>&1; then
+            tail -200 corpus-test.tsv
+            exit 1
+          fi
+          tail -5 corpus-test.tsv
+        timeout-minutes: 30
+
+  # The corpus comparison at the current-parity oracle (P4-130 criterion 1).
+  #
+  # The widest *real-world* differential surface here: a few thousand JPEGs
+  # generated by C `cjpeg` across its option matrix, plus the fuzz seeds and
+  # fixtures, every one of them decoded, re-encoded and transformed against
+  # `djpeg`/`cjpeg`/`jpegtran`. Its baseline twin answers at 3.1.4.1 alone, so
+  # until this job existed a 3.2.0 divergence anywhere in that corpus was
+  # unmeasured.
+  #
+  # Cheaper than its baseline rather than dearer, which is why this pair landed
+  # before the C Interop leg (whose twin is a second macOS source build) and
+  # the fuzz leg: upstream's official 3.2.0 deb serves
+  # x86_64 Linux, so this leg installs a package where the baseline builds its
+  # oracle from source. apt's own libjpeg-turbo serves neither leg: it ships
+  # 2.1.x, which is neither of the two releases the pair names.
+  test-corpus-current-oracle:
+    name: Corpus Test (C parity, oracle 3.2.0)
+    runs-on: ubuntu-latest
+    needs: [test-cross-encode]
+    env:
+      # The only thing that selects the oracle here, deliberately: the corpus
+      # harness resolves its tools through tests/helpers/oracle_prefix.rs, where
+      # an explicit prefix is exclusive. Nothing is added to PATH, so a harness
+      # that stopped reading this variable would find no djpeg at all and every
+      # row would be a skip — which `corpus_test` exits non-zero on. The
+      # alternative is the false green #569 found: a step named 3.2.0 measuring
+      # whatever else the runner carries.
+      LIBJPEG_TURBO_PREFIX: /opt/libjpeg-turbo
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install libjpeg-turbo 3.2.0 from official release
+        run: |
+          ARCH=$(dpkg --print-architecture)
+          VERSION=3.2.0
+          curl -fL -o /tmp/ljt320.deb \
+            "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${VERSION}/libjpeg-turbo-official_${VERSION}_${ARCH}.deb"
+          sudo apt-get install -y /tmp/ljt320.deb
+      # The release this corpus is compared against is asserted rather than
+      # assumed, at the prefix the harness resolves through: a deb that
+      # installed something else would otherwise run the whole leg green under
+      # a release it was not measuring (P4-130).
+      - name: Verify the oracle really is 3.2.0
+        run: |
+          /opt/libjpeg-turbo/bin/djpeg -version 2>&1 | tee /tmp/oracle-version.txt
+          grep -q "version 3.2.0" /tmp/oracle-version.txt
+          /opt/libjpeg-turbo/bin/cjpeg -version 2>&1 | grep -q "version 3.2.0"
+          /opt/libjpeg-turbo/bin/jpegtran -version 2>&1 | grep -q "version 3.2.0"
+      # Identical commands to the baseline leg's, which is what
+      # `every_leg_pair_is_compared_and_a_twin_runs_what_its_baseline_runs`
+      # compares: the corpus is regenerated by *this* leg's cjpeg, so the pair
+      # differs in the oracle release and in nothing else.
+      - name: Generate corpus
+        run: cargo run --locked --release --example generate_corpus
+        timeout-minutes: 15
+      - name: Run corpus test
+        run: |
+          if ! cargo run --locked --release --example corpus_test -- --corpus-dir tests/corpus/ > corpus-test.tsv 2>&1; then
+            tail -200 corpus-test.tsv
+            exit 1
+          fi
+          tail -5 corpus-test.tsv
+        timeout-minutes: 30
+
+  doc:
+    name: Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo doc --locked --no-deps

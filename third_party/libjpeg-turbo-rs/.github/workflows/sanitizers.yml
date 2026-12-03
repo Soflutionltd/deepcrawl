@@ -1,0 +1,420 @@
+# Sanitizer CI
+#
+# Runs AddressSanitizer (ASan) and UndefinedBehaviorSanitizer (UBSan) against
+# the workspace test suite to catch latent unsafe bugs in the FFI shim,
+# SIMD intrinsics, and buffer-management code.
+#
+# WHY NIGHTLY:
+#   The `-Z sanitizer=address` and `-Z ub-checks=yes` flags are unstable rustc
+#   features that require the nightly toolchain. Stable rustc does not expose
+#   them.  Note: rustc does not implement `sanitizer=undefined`; UB checking is
+#   done via `-Z ub-checks=yes` which instruments the binary with runtime UB
+#   traps (signed integer overflow, invalid enum discriminant, misaligned
+#   pointer access, etc.) beyond what `-C debug-assertions` provides.
+#
+# WHY EXPLICIT TARGET:
+#   When a -Z sanitizer flag is set, Cargo requires an explicit --target so
+#   the compiler can link against the sanitizer runtime for that specific
+#   architecture. Omitting --target produces a confusing "cannot find sanitizer
+#   runtime" error; specifying it makes the dependency explicit.
+#
+# WHY LINUX ONLY:
+#   macOS sanitizer runtimes have known false positives with NEON intrinsics
+#   under parallel test execution (the ASAN shadow-map racing across threads).
+#   Linux x86_64 ubuntu-latest produces clean, reliable results and covers the
+#   primary deployment target.
+#
+# HOW TO RUN LOCALLY (Linux or Docker):
+#   rustup install nightly
+#   rustup component add rust-src --toolchain nightly
+#
+#   # AddressSanitizer
+#   RUSTFLAGS="-Z sanitizer=address" \
+#   RUSTDOCFLAGS="-Z sanitizer=address" \
+#   LSAN_OPTIONS="suppressions=$(pwd)/lsan_suppressions.txt" \
+#   ASAN_OPTIONS="allocator_may_return_null=1" \
+#   cargo +nightly test --workspace --target x86_64-unknown-linux-gnu \
+#     --lib --no-fail-fast -- --test-threads=1
+#
+#   ASAN_OPTIONS is not optional: without it the P4-136 allocation-refusal
+#   test dies with `allocation-size-too-big` and this recipe stops
+#   reproducing the job below.  See the `ASAN_OPTIONS` entry in the asan
+#   job's `env:` for why it does not weaken the check.
+#
+#   # UndefinedBehaviorSanitizer (the ubsan job's flag; see WHY NIGHTLY)
+#   RUSTFLAGS="-Z ub-checks=yes" \
+#   cargo +nightly test --workspace --lib --no-fail-fast -- --test-threads=1
+#
+#   # Only the kernel-bounds tests (P4-191), under either flag set above
+#   cargo +nightly test --workspace --lib [--target ...] \
+#     -- kernel_bounds_tests --test-threads=1
+#
+# NOTE ON EXCLUDED TESTS:
+#   Integration tests (`--tests`) are excluded from the sanitizer matrix
+#   because they invoke external C binaries (djpeg / cjpeg / jpegtran) that
+#   are not built with sanitizer instrumentation.  Un-instrumented C code
+#   calling back into instrumented Rust triggers guaranteed false-positive
+#   leak/shadow-map reports from the ASAN runtime.  If a future PR adds a
+#   pure-Rust integration test, add it here explicitly.
+#
+#   The lib tests do NOT cover every unsafe block. A site is sanitized only
+#   if some lib unit test executes it on this x86_64 AVX2 runner, and many
+#   do not: NEON and wasm kernels never compile here, SSE2 arms lose to the
+#   AVX2 dispatch, and several AVX2 arms are unreachable from the encoder's
+#   padded strips. `docs/UNSAFE_INVENTORY.md`'s *Tool coverage* column says,
+#   per item, whether this workflow executes it. Some SIMD kernels Miri never
+#   interprets — the strided islow IDCTs, the AVX2 merged H2V2 wrapper and
+#   the encoder fdct helpers' AVX2 arms — get direct tests in modules named
+#   `kernel_bounds_tests` (P4-191, #609), which put each footprint flush
+#   against the end of an exact-size allocation so a one-byte overrun is an
+#   ASan report; the `kernel_bounds_tests` steps below check that those tests
+#   really ran.
+#
+# NOTE ON LSAN:
+#   LeakSanitizer runs automatically as part of ASan on Linux.  False
+#   positives from glibc internals (getenv, thread-local storage) and the
+#   system JPEG library are suppressed via lsan_suppressions.txt (checked in
+#   at the repo root).
+
+name: Sanitizers
+
+on:
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  asan:
+    name: AddressSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-Z sanitizer=address"
+      RUSTDOCFLAGS: "-Z sanitizer=address"
+      # Disable LSAN inside ASan to avoid false positives from glibc / system
+      # allocator internals that are not under our control.  Any suppressions
+      # we DO want to keep are in lsan_suppressions.txt.
+      LSAN_OPTIONS: "suppressions=${{ github.workspace }}/lsan_suppressions.txt:detect_leaks=1"
+      # Make ASan's allocator behave like a real one: return null for a
+      # request it cannot serve, instead of aborting with
+      # `allocation-size-too-big`.  Required by P4-136 criterion 4 — the
+      # decoder's input-derived allocations use `try_reserve_exact` precisely
+      # so that refusal becomes `JpegError::AllocationFailed`, and
+      # `allocator_refusal_is_an_error_not_an_abort` cannot observe that if
+      # ASan kills the process first.
+      #
+      # This does not weaken the job.  An *infallible* allocation handed a
+      # null still aborts, via Rust's own `handle_alloc_error` — so an
+      # oversized `vec![]` fails just as loudly as before.  What changes is
+      # only that code which asked to handle refusal is allowed to.
+      ASAN_OPTIONS: "allocator_may_return_null=1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Require AVX2 on the runner
+        # The x86_64 `kernel_bounds_tests` reach the AVX2 kernels only when
+        # the CPU reports AVX2, and on a host without it they print a NOTE and
+        # compare the fallback instead. That fallback comparison is not what
+        # this job is for, so a runner without AVX2 fails here rather than
+        # passing the step below without sanitizing an AVX2 store.
+        run: grep -qw avx2 /proc/cpuinfo
+
+      - name: Run lib tests under AddressSanitizer
+        # --lib: only unit tests compiled into the library — no external C
+        #        tool invocations that would produce ASAN false positives.
+        # --test-threads=1: prevents cross-thread ASAN shadow-map races that
+        #        cause false positives on SIMD intrinsic paths.
+        # --no-fail-fast: collect all failures in one run.
+        run: |
+          cargo +nightly test --locked \
+            --workspace \
+            --lib \
+            --target x86_64-unknown-linux-gnu \
+            --no-fail-fast \
+            -- --test-threads=1
+        timeout-minutes: 20
+
+      - name: Run the YUV decompress overrun guards under AddressSanitizer
+        # P4-234 (#667): tj3DecompressToYUV8 / tj3DecompressToYUVPlanes8 wrote
+        # unscaled planes into a buffer sized for the scaled image, and
+        # honoured a stride shorter than the plane. The tests detect a write
+        # into an 8 KiB sentinel band past each buffer on any build; here ASan
+        # also reports one that lands beyond the band. An integration test,
+        # so `--lib` above does not reach it; it runs no external C tool.
+        run: |
+          set -o pipefail
+          cargo +nightly test --locked \
+            -p libjpeg-turbo-rs-capi \
+            --test yuv_decompress_overrun_guard \
+            --target x86_64-unknown-linux-gnu \
+            -- --test-threads=1 2>&1 | tee yuv_overrun.log
+          passed=$(grep -E '^test result: ok\.' yuv_overrun.log | awk '{s += $4} END {print s + 0}')
+          if [ "$passed" -ne 4 ]; then
+            echo "yuv_decompress_overrun_guard: $passed passed, expected 4" >&2
+            exit 1
+          fi
+        timeout-minutes: 15
+
+      - name: Confirm the kernel_bounds_tests ran under AddressSanitizer
+        # The step above already ran these; this re-run (same flags, so no
+        # rebuild) exists to fail if they stop being selected — renamed out
+        # of the `kernel_bounds_tests` modules, cfg'd away, or deleted — which
+        # the step above would not notice. `tests/sanitizer_coverage_gate.rs`
+        # holds EXPECTED to the number of tests those modules declare.
+        env:
+          EXPECTED_KERNEL_BOUNDS_TESTS: "7"
+        run: |
+          set -o pipefail
+          cargo +nightly test --locked \
+            --workspace \
+            --lib \
+            --target x86_64-unknown-linux-gnu \
+            -- kernel_bounds_tests --test-threads=1 2>&1 | tee kernel_bounds.log
+          passed=$(grep -E '^test result: ok\.' kernel_bounds.log | awk '{s += $4} END {print s + 0}')
+          if [ "$passed" -ne "$EXPECTED_KERNEL_BOUNDS_TESTS" ]; then
+            echo "kernel_bounds_tests: $passed passed, expected $EXPECTED_KERNEL_BOUNDS_TESTS" >&2
+            exit 1
+          fi
+        timeout-minutes: 10
+
+  ubsan:
+    name: UndefinedBehaviorSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # -Z ub-checks=yes instruments the binary with runtime UB traps beyond
+      # what debug-assertions covers: signed integer overflow, invalid enum
+      # discriminant, misaligned pointer dereference, null pointer arithmetic.
+      # rustc does not implement `sanitizer=undefined`; ub-checks is the
+      # correct nightly UB detection knob.
+      RUSTFLAGS: "-Z ub-checks=yes"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Require AVX2 on the runner
+        # Same reason as the ASan job: without AVX2 the x86_64
+        # `kernel_bounds_tests` compare a fallback, not the AVX2 kernels.
+        run: grep -qw avx2 /proc/cpuinfo
+
+      - name: Run lib tests under ub-checks
+        # --lib: same rationale as ASan job — avoids un-instrumented C tools.
+        # No explicit --target needed since ub-checks does not require the
+        # sanitizer runtime linking that -Z sanitizer=address requires.
+        run: |
+          cargo +nightly test --locked \
+            --workspace \
+            --lib \
+            --no-fail-fast \
+            -- --test-threads=1
+        timeout-minutes: 20
+
+      - name: Confirm the kernel_bounds_tests ran under ub-checks
+        # Same check as the ASan job's twin step, against this job's build.
+        env:
+          EXPECTED_KERNEL_BOUNDS_TESTS: "7"
+        run: |
+          set -o pipefail
+          cargo +nightly test --locked \
+            --workspace \
+            --lib \
+            -- kernel_bounds_tests --test-threads=1 2>&1 | tee kernel_bounds.log
+          passed=$(grep -E '^test result: ok\.' kernel_bounds.log | awk '{s += $4} END {print s + 0}')
+          if [ "$passed" -ne "$EXPECTED_KERNEL_BOUNDS_TESTS" ]; then
+            echo "kernel_bounds_tests: $passed passed, expected $EXPECTED_KERNEL_BOUNDS_TESTS" >&2
+            exit 1
+          fi
+        timeout-minutes: 10
+
+  # P4-11 C-boundary sanitizer harness.
+  #
+  # The `asan` job above only exercises `--lib` tests — Rust code calling
+  # Rust code, with the FFI surface deliberately excluded to avoid the
+  # documented un-instrumented-C false positives.  That leaves every
+  # `pub extern "C"` symbol in the capi crate (tj3*, jpeg_*) uncovered by
+  # sanitizer runs.
+  #
+  # This job closes that gap with a tiny un-instrumented C driver that
+  # `dlopen`s an ASan-instrumented Rust cdylib and decodes a corpus of real
+  # JPEG fixtures through the documented TurboJPEG v3 API.  Any unsafe
+  # behavior at the FFI boundary (wrong free, OOB read in the conversion
+  # layer, undefined behavior in `unsafe fn` wrappers) trips a sanitizer
+  # report that fails the job.
+  #
+  # WHY THIS IS THE CORRECT CONFIGURATION:
+  #   The bidirectional ASan handoff (un-instrumented C → instrumented
+  #   Rust → un-instrumented C) is exactly what OSS-Fuzz / Pulse / Pizza
+  #   expect for Rust-codec-via-C-driver enrollment.  Un-instrumented C is
+  #   actively required here: instrumenting the harness would re-introduce
+  #   the parallel-test-runner false positives the `asan` job documents.
+  c_boundary_asan:
+    name: C-boundary AddressSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-Z sanitizer=address"
+      RUSTDOCFLAGS: "-Z sanitizer=address"
+      LSAN_OPTIONS: "suppressions=${{ github.workspace }}/lsan_suppressions.txt:detect_leaks=0"
+      # abort_on_error=1: any sanitizer report fails the job immediately.
+      # detect_leaks=0: leak-checking is covered by the `asan` job and would
+      #                  false-positive on the un-instrumented C harness.
+      ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1:halt_on_error=1"
+      # Both C drivers are compiled with `-fsanitize=address,undefined`, but
+      # UBSan's default mode prints a diagnostic and *continues*, so a finding
+      # in either would leave this step green while the exit status stayed 0.
+      # The halting is compiled in — both `cc` lines below carry
+      # `-fno-sanitize-recover=undefined`, which is the mechanism this comment
+      # was measured against; `halt_on_error` here is the runtime twin, kept so
+      # a driver built without the flag still stops, and `print_stacktrace` is
+      # what makes the report usable. (Whether the drivers should be
+      # instrumented at all is the separate question P4-208 records; this only
+      # makes the instrumentation that is already here able to fail.)
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build ASan-instrumented cdylib
+        run: |
+          cargo +nightly build --locked \
+            -p libjpeg-turbo-rs-capi \
+            --release \
+            --target x86_64-unknown-linux-gnu
+        timeout-minutes: 20
+
+      - name: Compile C harness with -fsanitize=address,undefined
+        # -fsanitize=address,undefined: trip on FFI-boundary memory errors
+        # and undefined behavior in the C side of the call.
+        # -ldl: dynamic loader for runtime cdylib resolution.
+        # -O1 -g: keep symbols + line numbers for sanitizer reports.
+        run: |
+          cc -O1 -g \
+             -fsanitize=address,undefined \
+             -fno-sanitize-recover=undefined \
+             -fno-omit-frame-pointer \
+             examples/sanitizer_c_harness/harness.c \
+             -ldl \
+             -o /tmp/c_boundary_harness
+
+      - name: Run C harness against testimage corpus
+        # The cdylib path is the v8 SONAME the build defaults to (P4-3).
+        # We dlopen the unversioned .so to keep the harness independent
+        # of soname-symlink layout in /usr/local.
+        run: |
+          LIB="target/x86_64-unknown-linux-gnu/release/liblibjpeg_turbo_rs_capi.so"
+          test -f "$LIB" || { echo "cdylib missing: $LIB"; exit 1; }
+          # Restrict to a small curated set so the job stays well under
+          # 30 minutes even if a regression slows the decoder dramatically.
+          # The three fixtures span baseline + progressive + arithmetic
+          # through the tj3Decompress8 surface. This comment used to claim a
+          # fourth, 12-bit one; there is none. The 12-bit path, the compress
+          # path and the tj3Alloc/tj3Free contract cross the boundary in the
+          # misuse harness below instead.
+          /tmp/c_boundary_harness "$LIB" \
+            references/libjpeg-turbo/testimages/testorig.jpg \
+            references/libjpeg-turbo/testimages/testimgint.jpg \
+            references/libjpeg-turbo/testimages/testimgari.jpg
+        timeout-minutes: 10
+
+      # P4-141 criterion 3, second half: the process-isolated C-ABI misuse
+      # harness.  The corpus harness above answers "does a well-formed decode
+      # stay clean at the boundary?".  This one answers what the criterion
+      # actually names — `init→destroy→destroy`, undersized output buffers,
+      # pitch boundaries, maximum dimensions, concurrent handles and the
+      # allocator contract — by driving each of them in its own process, so a
+      # case that faults is one case's exit status rather than the job's only
+      # signal.
+      #
+      # `crates/libjpeg-turbo-rs-capi/tests/cabi_misuse_harness.rs` runs the
+      # same C source on every pull request and compares each transcript
+      # against a stock libturbojpeg.  Here the point is different: the cases
+      # run against an ASan-instrumented cdylib, which is the only place a
+      # 12-bit entry point, a compress, or a tj3Alloc/tj3Free pair crosses the
+      # C boundary under a sanitizer at all — the `asan`/`ubsan` jobs above are
+      # --workspace --lib, so they reach those paths in Rust only. Those are
+      # the C-boundary gaps P4-141 criterion 2 records.
+      - name: Compile the C-ABI misuse harness
+        run: |
+          cc -O1 -g \
+             -fsanitize=address,undefined \
+             -fno-sanitize-recover=undefined \
+             -fno-omit-frame-pointer \
+             crates/libjpeg-turbo-rs-capi/examples/cabi_misuse_harness.c \
+             -ldl -lpthread \
+             -o /tmp/cabi_misuse_harness
+
+      - name: Run every misuse case in its own process
+        run: |
+          set -u
+          LIB="target/x86_64-unknown-linux-gnu/release/liblibjpeg_turbo_rs_capi.so"
+          FIXTURE="references/libjpeg-turbo/testimages/testorig.jpg"
+          test -f "$LIB" || { echo "cdylib missing: $LIB"; exit 1; }
+          # The case list is duplicated from CASES in
+          # cabi_misuse_harness.rs on purpose: that file's
+          # `every_harness_case_is_driven` holds the C driver and the Rust
+          # runner together, and this loop is checked against the driver by
+          # the count assertion below, so a case added to the harness and
+          # forgotten here fails rather than silently dropping out of the
+          # sanitizer leg.
+          CASES="lifecycle handle_defaults parameter_applicability \
+                 null_handle pitch_boundaries undersized_output \
+                 max_dimensions concurrent_handles alloc_ownership \
+                 precision12 cropping_region yuv_overrun"
+          ran=0
+          for case in $CASES; do
+            echo "--- $case"
+            /tmp/cabi_misuse_harness "$LIB" "$case" "$FIXTURE" || {
+              echo "case $case failed under ASan/UBSan" >&2
+              exit 1
+            }
+            ran=$((ran + 1))
+          done
+          # The driver dispatches these twelve plus two selftests. A mismatch
+          # means the harness grew a case this loop does not run. Counting
+          # distinct names rather than matching lines: the fixture-requirement
+          # block tests some of the same names a second time.
+          dispatched=$(grep -o 'strcmp(case_name, "[a-z0-9_]*"' \
+            crates/libjpeg-turbo-rs-capi/examples/cabi_misuse_harness.c \
+            | cut -d'"' -f2 | sort -u | wc -l)
+          if [ "$dispatched" -ne "$((ran + 2))" ]; then
+            echo "harness dispatches $dispatched cases; this loop ran $ran plus 2 selftests" >&2
+            exit 1
+          fi
+          # The guard page has to be armed here too: without it every overrun
+          # check above passes while measuring nothing.
+          if /tmp/cabi_misuse_harness "$LIB" selftest_guard_page; then
+            echo "the deliberate overrun did not fault under ASan" >&2
+            exit 1
+          fi
+        timeout-minutes: 10

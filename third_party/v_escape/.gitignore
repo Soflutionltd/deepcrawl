@@ -1,0 +1,23 @@
+# Ignore the target directory, which contains compiled files
+target/
+
+# Ignore Cargo.lock for libraries, but not for applications
+# If this is a library, uncomment the following line
+Cargo.lock
+
+# Ignore build artifacts
+**/*.rs.bk
+
+# Ignore editor and IDE specific files
+/.idea/
+/.vscode/
+/*.sublime-workspace
+
+# Ignore OS generated files
+.DS_Store
+Thumbs.db
+
+# Ignore temporary files
+*.tmp
+*.swp
+*.swo

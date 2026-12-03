@@ -1,0 +1,154 @@
+name: Continuous integration
+on: [push, pull_request]
+
+env:
+  KRILLA_THRESHOLD: "110"
+  STORE: ""
+  RUSTFLAGS: "-Dwarnings"
+  RUSTDOCFLAGS: "-Dwarnings"
+
+jobs:
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Get Rust toolchain
+        uses: dtolnay/rust-toolchain@1.92.0
+
+      - name: Get Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Pull sitro Docker image
+        run: docker pull vallaris/sitro-backends:latest
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y ghostscript libfontconfig1-dev
+
+      - name: Download Arlington model
+        run: |
+          curl -LO https://software.verapdf.org/dev/arlington/1.31/verapdf-arlington-1.31.39-installer.zip
+          unzip verapdf-arlington-1.31.39-installer.zip
+          cd verapdf-arlington-1.31.39
+          java -jar verapdf-izpack-installer-1.31.39.jar ../.github/arlington.xml
+
+      - name: Download verapdf model
+        run: |
+          curl -LO https://software.verapdf.org/dev/1.31/verapdf-greenfield-1.31.40-installer.zip
+          unzip verapdf-greenfield-1.31.40-installer.zip
+          cd verapdf-greenfield-1.31.40
+          java -jar verapdf-izpack-installer-1.31.40.jar ../.github/verapdf.xml
+
+      - name: Build
+        run: cargo build
+
+      - name: Run tests
+        run: cargo test --features visreg -- --nocapture
+
+      - name: Install pdfcpu
+        run: |
+          git clone https://github.com/LaurenzV/pdfcpu /tmp/pdfcpu
+          cd /tmp/pdfcpu
+          git checkout ba722cec
+          go install ./cmd/pdfcpu
+
+      - name: Validate store PDFs with pdfcpu
+        run: |
+          set -o pipefail
+          cd store
+          shopt -s globstar nullglob
+          "$HOME/go/bin/pdfcpu" validate -m strict **/*.pdf 2>&1 | tee /tmp/pdfcpu-validate.log
+          ! grep -q "validation error" /tmp/pdfcpu-validate.log
+
+      - name: Upload artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          path: ./diffs
+
+      - name: Run Arlington PDF tests
+        # Exclude tests due to Arlington incorrectly requiring the DA key for non-variable text form fields.
+        # See https://github.com/LaurenzV/krilla/pull/423#issuecomment-5604746032
+        run: find ./store -name "*.pdf"
+          ! -path "./store/snapshots/forms_checkbox.pdf"
+          ! -path "./store/snapshots/forms_push_button.pdf"
+          ! -path "./store/snapshots/forms_radio_group.pdf"
+          ! -path "./store/snapshots/forms_reset_action.pdf"
+          ! -path "./store/snapshots/validate_pdf_ua1_full_example.pdf"
+          | xargs /tmp/arlington/arlington-pdf-model-checker --format text -r -v --loglevel 0 -e ISO_19005_3
+
+      - name: Run veraPDF tests
+        run: find store -name "validate*.pdf"
+          | xargs /tmp/verapdf/verapdf --format text -r -v --loglevel 0
+
+      - name: Check PDFs with ghostscript
+        run: python3 check_gs.py
+
+  tests-cross-platform:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Get Rust toolchain
+        uses: dtolnay/rust-toolchain@1.92.0
+
+      - name: Get Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: ${{ matrix.os != 'macos-latest' }} # works around https://github.com/Swatinem/rust-cache/issues/341
+
+      - name: Run tests
+        run: cargo test --workspace -- --nocapture
+
+  checks:
+    name: Check clippy, formatting, and documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-hack
+      - run: cargo clippy
+      - run: cargo fmt --check --all
+      - run: cargo doc --workspace --no-deps
+      - run: cargo hack check --each-feature
+
+  min-version:
+    name: Check minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace
+
+  check-generated-code:
+    name: Ensure the generated code is up-to-date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: Swatinem/rust-cache@v2
+      - name: run code generator
+        run: cargo run --bin=codegen
+      - name: check for uncommitted changes
+        run: git diff --exit-code

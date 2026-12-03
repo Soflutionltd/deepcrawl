@@ -1,0 +1,14 @@
+homepage: "https://github.com/developer0hye/libjpeg-turbo-rs"
+language: rust
+primary_contact: "yhkwon@markany.com"
+auto_ccs:
+  - "yhkwon@markany.com"
+main_repo: "https://github.com/developer0hye/libjpeg-turbo-rs"
+file_github_issue: true
+# OSS-Fuzz supports only AddressSanitizer + libFuzzer for Rust projects
+# (google.github.io/oss-fuzz/getting-started/new-project-guide/rust-lang/);
+# listing `undefined` and `memory` would be rejected or never run.
+sanitizers:
+  - address
+fuzzing_engines:
+  - libfuzzer
