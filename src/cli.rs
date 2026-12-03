@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 use crate::init::{self, InitArguments};
-use crate::mcp::{Call, CrawlToolRequest, Deepcrawl, MapRequest, ScrapeRequest};
+use crate::mcp::{Call, CrawlToolRequest, Deepcrawl, MapRequest, ScrapeRequest, TrackRequest};
 use crate::{budget, guard, proxy};
 
 #[derive(Debug, Parser)]
@@ -28,6 +28,8 @@ pub struct Cli {
 enum Command {
     /// Reads one page, or the PDF at that address, and prints it as markdown
     Scrape(ScrapeArguments),
+    /// Reads one page, says what changed since it was last tracked, and keeps this reading as the reference
+    Track(TrackArguments),
     /// Follows the links of a site and prints the beginning of each page
     Crawl(CrawlArguments),
     /// Lists the addresses of a site
@@ -70,9 +72,27 @@ struct ScrapeArguments {
     /// Remove what this CSS selector matches (may be repeated)
     #[arg(long = "exclude-tag", value_name = "SELECTOR")]
     exclude_tags: Vec<String>,
-    /// Say what changed since the last tracked reading, and keep this one as the reference
+}
+
+#[derive(Debug, Args)]
+struct TrackArguments {
+    /// Address of the page (http or https, public internet)
+    url: String,
+    /// Compare the whole page instead of its main content
     #[arg(long)]
-    track_changes: bool,
+    whole_page: bool,
+    /// Leave out the list of links
+    #[arg(long)]
+    no_links: bool,
+    /// Leave out the list of images
+    #[arg(long)]
+    no_images: bool,
+    /// Start with the engines that run JavaScript
+    #[arg(long)]
+    js: bool,
+    /// How many characters of the page are printed
+    #[arg(long, value_name = "COUNT")]
+    max_chars: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -143,10 +163,19 @@ impl Command {
                 js_render: given(asked.js),
                 max_chars: asked.max_chars,
                 offset: asked.offset,
-                track_changes: given(asked.track_changes),
+                track_changes: None,
                 format: asked.format,
                 include_tags: listed(asked.include_tags),
                 exclude_tags: listed(asked.exclude_tags),
+            }),
+            Self::Track(asked) => Call::Track(TrackRequest {
+                url: asked.url,
+                main_content_only: asked.whole_page.then_some(false),
+                include_links: asked.no_links.then_some(false),
+                include_images: asked.no_images.then_some(false),
+                js_render: given(asked.js),
+                max_chars: asked.max_chars,
+                offset: None,
             }),
             Self::Crawl(asked) => Call::Crawl(CrawlToolRequest {
                 url: asked.url,
@@ -291,6 +320,32 @@ mod tests {
     }
 
     #[test]
+    fn tracking_is_a_command_of_its_own() {
+        let Call::Track(request) = parsed(&[
+            "track",
+            "https://example.com/pricing",
+            "--whole-page",
+            "--max-chars",
+            "500",
+        ]) else {
+            panic!("track was asked");
+        };
+        assert_eq!(request.url, "https://example.com/pricing");
+        assert_eq!(request.main_content_only, Some(false));
+        assert_eq!(request.max_chars, Some(500));
+        assert_eq!(request.include_links, None);
+        assert_eq!(request.js_render, None);
+        // The option scrape had is gone: a reading that keeps a reference is asked by name.
+        let scrape_tracking = Cli::try_parse_from([
+            "deepcrawl-mcp",
+            "scrape",
+            "https://example.com",
+            "--track-changes",
+        ]);
+        assert!(scrape_tracking.is_err());
+    }
+
+    #[test]
     fn the_options_of_a_crawl_and_of_a_map_reach_their_tools() {
         let Call::Crawl(crawl) = parsed(&[
             "crawl",
@@ -330,7 +385,7 @@ mod tests {
     fn an_option_that_is_not_ours_still_starts_the_server() {
         use std::ffi::OsStr;
 
-        for asked in ["scrape", "init", "download", "--help", "-V"] {
+        for asked in ["scrape", "track", "init", "download", "--help", "-V"] {
             assert!(is_asked(OsStr::new(asked)), "{asked}");
         }
         for left_to_the_server in ["--stdio", "-x", "--transport=stdio"] {

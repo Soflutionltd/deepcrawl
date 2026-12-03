@@ -10,7 +10,7 @@ use serde_json::json;
 use support::{Client, SERVER};
 
 #[test]
-fn the_server_introduces_itself_and_lists_its_nine_tools() {
+fn the_server_introduces_itself_and_lists_its_ten_tools() {
     let mut client = Client::start();
     let listed = client.request("tools/list", json!({}));
     let mut names: Vec<&str> = listed["result"]["tools"]
@@ -31,16 +31,19 @@ fn the_server_introduces_itself_and_lists_its_nine_tools() {
             "deepcrawl_map",
             "deepcrawl_scrape",
             "deepcrawl_screenshot",
-            "deepcrawl_search"
+            "deepcrawl_search",
+            "deepcrawl_track"
         ]
     );
-    // The clone writes files and interact acts on pages: a host shows the others as safe to call.
+    // The clone writes files, interact acts on pages and track keeps a reference on disk:
+    // a host shows the others as safe to call.
     for tool in listed["result"]["tools"]
         .as_array()
         .expect("the tools are listed")
     {
         let read_only = tool["annotations"]["readOnlyHint"].as_bool();
-        let expected = tool["name"] != "deepcrawl_clone" && tool["name"] != "deepcrawl_interact";
+        let expected = !["deepcrawl_clone", "deepcrawl_interact", "deepcrawl_track"]
+            .contains(&tool["name"].as_str().expect("a tool has a name"));
         assert_eq!(read_only, Some(expected), "{}", tool["name"]);
     }
 }
@@ -328,7 +331,7 @@ fn engine_mode_only_reads_pages() {
 /// Started with a command, the executable runs it and ends instead of serving.
 #[test]
 fn a_command_refuses_an_address_of_this_machine_like_the_tool_does() {
-    for command in ["scrape", "crawl", "map"] {
+    for command in ["scrape", "track", "crawl", "map"] {
         let run = Command::new(SERVER)
             .args([command, "http://127.0.0.1:8080/"])
             .env_remove("DEEPCRAWL_PROXY")

@@ -82,8 +82,8 @@ const MAX_IMAGE_CHARS: usize = 5_000_000;
 const INSTRUCTIONS: &str = "deepcrawl reads public web pages without an API key and returns them as markdown. \
 It keeps no cookies from one call to the next and never logs in, so it cannot read pages behind a login; use a browser tool for those. \
 Every tool only reads the web, except deepcrawl_interact, which can click and type on a page. On this machine, deepcrawl_clone writes the files of a copy into a folder that is new, empty or left by an earlier clone; \
-the others write nothing but their own cache: pages a crawl read in the last day, and the reference of a page read with trackChanges.\n\
-Usual order: deepcrawl_scrape for one page; deepcrawl_batch for several pages whose addresses you already have; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
+the others write nothing but their own cache: pages a crawl read in the last day, and the reference of a page read with deepcrawl_track.\n\
+Usual order: deepcrawl_scrape for one page; deepcrawl_track for a page to watch from one day to the next; deepcrawl_batch for several pages whose addresses you already have; deepcrawl_map to see how big a site is before deepcrawl_crawl.\n\
 deepcrawl_batch reads up to 20 pages in one call, four at a time, on any sites, and returns them in the order asked. The 60000 characters of one result are shared between the pages, short pages whole first: \
 for many long pages ask for fewer at a time, or read the one you need with deepcrawl_scrape. A page that could not be read is listed with the reason and does not fail the others; no page is started after 90 seconds.\n\
 deepcrawl_search looks a query up on the web and returns up to 10 results, each with its title, address and excerpt, with market (\"fr-FR\") for results of one country and language \
@@ -111,9 +111,9 @@ width goes from 320 to 2560 pixels and height from 320 to 8000. An image over 5 
 deepcrawl_scrape reads one page: title, description, the engine that read it, markdown, then the images and links found on it. \
 includeTags keeps only the parts of the page matching its CSS selectors (the page is then not reduced to its article) and excludeTags removes parts before the page is read: use them when you know the structure of the page and want one block of it, or want comments or menus out. \
 The title and the description stay those of the whole page; the text, the images and the links are those of what was kept. A selection that leaves no text is an error, and so is includeTags matching nothing. \
-format \"html\" returns the cleaned HTML the markdown is made from instead of the markdown, and \"rawHtml\" the page as it was received: ask for them only when the markup itself is needed, they cost several times the characters of markdown. Neither goes with trackChanges, nor does a selection of tags; a PDF is read as markdown only. \
-With trackChanges: true it first says what changed since the last reading of that page made with trackChanges: the lines that appeared and the lines that disappeared (a line that only moved is not a change), \
-then keeps this reading as the new reference, on this machine, for as long as it is not replaced. The first tracked reading has nothing to compare with. Use it to watch a price, a status page or a changelog between two conversations.\n\
+format \"html\" returns the cleaned HTML the markdown is made from instead of the markdown, and \"rawHtml\" the page as it was received: ask for them only when the markup itself is needed, they cost several times the characters of markdown. A PDF is read as markdown only.\n\
+deepcrawl_track reads one page as deepcrawl_scrape does, in markdown, and first says what changed since the last reading of that page made with deepcrawl_track: the lines that appeared and the lines that disappeared (a line that only moved is not a change), \
+then keeps this reading as the new reference, on this machine, for as long as it is not replaced. The first tracked reading has nothing to compare with. The article of a page and the whole page (mainContentOnly: false) have each their own reference. It is the one reading tool that is not read-only, because of that reference: use it to watch a price, a status page or a changelog between two conversations.\n\
 deepcrawl_map lists the addresses of a site (200 by default, 500 at most) from its sitemaps, robots.txt and the links of the given page. With a sitemap it reads one page; a site that has none is mapped by following its links: besides the page given, up to 20 pages at most two links away are read for their links.\n\
 deepcrawl_crawl follows the links of one site from the given page (20 pages by default, 100 at most) and returns the start of each page; read a whole page with deepcrawl_scrape. \
 Both take includePaths and excludePaths, regular expressions looked for in the path of a page with its query (\"^/docs/\", \"/tag/\", \"page=\\d+\"), and the crawl takes maxDepth, the number of links followed from the first page: \
@@ -191,9 +191,9 @@ pub struct ScrapeRequest {
         description = "Position of the first markdown character to return, to read the rest of a page that was cut (default: 0)"
     )]
     pub offset: Option<usize>,
-    #[schemars(
-        description = "Compare the page with its last read made with this parameter, say which lines appeared or disappeared, then keep this read as the new reference (default: false)"
-    )]
+    /// Where the tracking of changes was before `deepcrawl_track`: no longer announced,
+    /// still read so that asking for it is refused instead of ignored.
+    #[schemars(skip)]
     pub track_changes: Option<bool>,
     #[schemars(
         description = "Form of the returned content: \"markdown\" (default), \"html\" for the cleaned HTML the markdown is made from (no scripts or styles, absolute addresses), or \"rawHtml\" for the HTML of the page as it was received"
@@ -207,6 +207,33 @@ pub struct ScrapeRequest {
         description = "CSS selectors of the parts to remove before reading, 20 at most, for example [\"nav\", \".comments\"]"
     )]
     pub exclude_tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackRequest {
+    #[schemars(description = "URL of the page to watch (http or https, public internet)")]
+    pub url: String,
+    #[schemars(
+        description = "Compare the article of the page, without navigation and footer, when the page has an article (default: true). The article and the whole page have each their own reference"
+    )]
+    pub main_content_only: Option<bool>,
+    #[schemars(description = "List the links found on the page (default: true)")]
+    pub include_links: Option<bool>,
+    #[schemars(description = "List the image URLs (default: true)")]
+    pub include_images: Option<bool>,
+    #[schemars(
+        description = "Start directly with an engine that runs JavaScript, skipping the plain request (default: false)"
+    )]
+    pub js_render: Option<bool>,
+    #[schemars(
+        description = "Maximum number of markdown characters returned (default: 60000). The whole page is compared whatever this is"
+    )]
+    pub max_chars: Option<usize>,
+    #[schemars(
+        description = "Position of the first markdown character to return (default: 0). Reading the rest of a page this way compares it again: use deepcrawl_scrape with offset instead"
+    )]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -524,6 +551,7 @@ impl Deepcrawl {
             .scope(async {
                 match call {
                     Call::Scrape(request) => self.scrape(Parameters(request)).await,
+                    Call::Track(request) => self.track(Parameters(request)).await,
                     Call::Crawl(request) => self.crawl(Parameters(request)).await,
                     Call::Map(request) => self.map(Parameters(request)).await,
                 }
@@ -549,6 +577,7 @@ impl Deepcrawl {
 /// A tool asked for from the command line.
 pub enum Call {
     Scrape(ScrapeRequest),
+    Track(TrackRequest),
     Crawl(CrawlToolRequest),
     Map(MapRequest),
 }
@@ -561,6 +590,44 @@ impl Deepcrawl {
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn scrape(&self, Parameters(request): Parameters<ScrapeRequest>) -> CallToolResult {
+        if request.track_changes == Some(true) {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "Error: trackChanges is no longer a parameter of deepcrawl_scrape, which only reads: call deepcrawl_track with the same url to see what changed on the page",
+            )]);
+        }
+        self.read_page(request, false).await
+    }
+
+    #[tool(
+        name = "deepcrawl_track",
+        description = "Reads a public web page as deepcrawl_scrape does and first says what changed since the last time this tool read it: the lines that appeared and the lines that disappeared. Then keeps this reading as the new reference, in the cache folder of this machine: that file is all it writes. For a price, a status page or a changelog to watch between two conversations. No API key.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn track(&self, Parameters(request): Parameters<TrackRequest>) -> CallToolResult {
+        let request = ScrapeRequest {
+            url: request.url,
+            main_content_only: request.main_content_only,
+            include_links: request.include_links,
+            include_images: request.include_images,
+            js_render: request.js_render,
+            max_chars: request.max_chars,
+            offset: request.offset,
+            track_changes: None,
+            format: None,
+            include_tags: None,
+            exclude_tags: None,
+        };
+        self.read_page(request, true).await
+    }
+
+    /// Reads one page as `deepcrawl_scrape` returns it. When `tracked`, the answer opens
+    /// with what changed since the last tracked reading, which this one then replaces.
+    async fn read_page(&self, request: ScrapeRequest, tracked: bool) -> CallToolResult {
         let options = ExtractOptions {
             main_content_only: request.main_content_only.unwrap_or(true),
             include_links: request.include_links.unwrap_or(true),
@@ -592,16 +659,9 @@ impl Deepcrawl {
             Ok(tags) => tags,
             Err(refusal) => return failed(refusal),
         };
-        let track_changes = request.track_changes.unwrap_or(false);
         if tags.is_some() && format == PageFormat::RawHtml {
             return failed(
                 "includeTags and excludeTags do not apply to rawHtml, which is the page as it was received: ask for html"
-                    .to_owned(),
-            );
-        }
-        if track_changes && (tags.is_some() || format != PageFormat::Markdown) {
-            return failed(
-                "trackChanges compares the markdown of the page or of its article from one reading to the next: it cannot be used with includeTags, excludeTags or format"
                     .to_owned(),
             );
         }
@@ -658,7 +718,7 @@ impl Deepcrawl {
             }
             None => render_scrape(&reading, window),
         };
-        if track_changes {
+        if tracked {
             let view = if options.main_content_only {
                 "article"
             } else {
@@ -1291,7 +1351,7 @@ fn render_changes(comparison: &Comparison) -> String {
         list.join("\n")
     };
     match comparison {
-        Comparison::First => "## Changes\nFirst tracked reading of this page: it is kept as the reference. Call again with trackChanges later to see what changed.".to_owned(),
+        Comparison::First => "## Changes\nFirst tracked reading of this page: it is kept as the reference. Call deepcrawl_track again later to see what changed.".to_owned(),
         Comparison::Same { since } => format!(
             "## Changes\nNo change since the reading of {}.",
             moment(*since)
@@ -2211,9 +2271,55 @@ mod tests {
                 "deepcrawl_map",
                 "deepcrawl_scrape",
                 "deepcrawl_screenshot",
-                "deepcrawl_search"
+                "deepcrawl_search",
+                "deepcrawl_track"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn tracking_is_asked_of_its_own_tool_and_scrape_only_reads() {
+        let server = Deepcrawl::new(None, Limits::default()).expect("the server builds");
+        let tools = server.tool_router.list_all();
+        let named = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect("the tool is listed")
+        };
+        let read_only = |name: &str| {
+            named(name)
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint)
+        };
+        assert_eq!(read_only("deepcrawl_scrape"), Some(true));
+        assert_eq!(read_only("deepcrawl_track"), Some(false));
+        let has = |name: &str, parameter: &str| {
+            named(name)
+                .input_schema
+                .get("properties")
+                .and_then(|properties| properties.get(parameter))
+                .is_some()
+        };
+        assert!(has("deepcrawl_scrape", "format"));
+        assert!(!has("deepcrawl_scrape", "trackChanges"));
+        assert!(has("deepcrawl_track", "mainContentOnly"));
+        for absent in ["trackChanges", "format", "includeTags", "excludeTags"] {
+            assert!(!has("deepcrawl_track", absent), "{absent}");
+        }
+
+        // Asked of scrape, it is refused before the page is read, not ignored.
+        let request: ScrapeRequest = serde_json::from_value(serde_json::json!({
+            "url": "https://example.com",
+            "trackChanges": true
+        }))
+        .expect("the parameter is still understood");
+        let refusal = server
+            .answer(Call::Scrape(request))
+            .await
+            .expect_err("scrape no longer tracks");
+        assert!(refusal.contains("deepcrawl_track"), "{refusal}");
     }
 
     fn shot_request(

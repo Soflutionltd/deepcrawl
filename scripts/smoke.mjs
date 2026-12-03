@@ -16,6 +16,7 @@ const TOOLS = [
   'deepcrawl_scrape',
   'deepcrawl_screenshot',
   'deepcrawl_search',
+  'deepcrawl_track',
 ];
 const expected = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const executable = process.argv[2];

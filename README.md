@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/deepcrawl-mcp"><img src="https://img.shields.io/npm/v/deepcrawl-mcp.svg?style=flat-square&color=06b6d4" alt="npm version" /></a>
-  <img src="https://img.shields.io/badge/tools-9-8b5cf6?style=flat-square" alt="9 tools" />
+  <img src="https://img.shields.io/badge/tools-10-8b5cf6?style=flat-square" alt="10 tools" />
   <img src="https://img.shields.io/badge/price-free-06b6d4?style=flat-square" alt="free" />
   <img src="https://img.shields.io/badge/API_keys-none-06b6d4?style=flat-square" alt="no API keys" />
 </p>
@@ -48,7 +48,8 @@ Node 18.17 or later is needed to start it; the server itself is the executable n
 
 | Tool | What it does |
 |------|--------------|
-| `deepcrawl_scrape` | One page as clean markdown, with its title, description, images and links. Reads PDFs and Word, Excel and PowerPoint documents (.docx, .xlsx, .pptx) as text. `includeTags` and `excludeTags` keep or drop parts of the page by CSS selector; `format` returns its HTML instead, cleaned (`html`) or as received (`rawHtml`). `trackChanges` says what changed since the last tracked reading. |
+| `deepcrawl_scrape` | One page as clean markdown, with its title, description, images and links. Reads PDFs and Word, Excel and PowerPoint documents (.docx, .xlsx, .pptx) as text. `includeTags` and `excludeTags` keep or drop parts of the page by CSS selector; `format` returns its HTML instead, cleaned (`html`) or as received (`rawHtml`). |
+| `deepcrawl_track` | One page as `deepcrawl_scrape` returns it, preceded by what changed since this tool last read it: the lines that appeared and those that disappeared. Keeps the reading as the new reference in the cache folder, which is why it is not announced as read-only. |
 | `deepcrawl_batch` | Up to 20 pages in one call, four at a time, in the order asked. |
 | `deepcrawl_search` | A web or news search: up to 10 results with title, address and excerpt, limited to a period if asked, and the first pages read in the same call. |
 | `deepcrawl_map` | The addresses of a site, from its sitemaps and robots.txt, or by following its links when it has no sitemap. |
@@ -66,11 +67,12 @@ The same executable reads a page or a site without an MCP client, and prints wha
 
 ```bash
 npx -y deepcrawl-mcp@latest scrape https://example.com
+npx -y deepcrawl-mcp@latest track https://example.com/pricing
 npx -y deepcrawl-mcp@latest crawl https://example.com/docs --max-pages 10 --include-path "/docs/*"
 npx -y deepcrawl-mcp@latest map https://example.com --max-urls 100
 ```
 
-`scrape`, `crawl` and `map` take the options of their tools (`--help` lists them), apply the same limits and read the same environment variables. A refusal is written to the error output and ends the command with status 1.
+`scrape`, `track`, `crawl` and `map` take the options of their tools (`--help` lists them), apply the same limits and read the same environment variables. A refusal is written to the error output and ends the command with status 1.
 
 ## What it will not do
 

@@ -1,7 +1,7 @@
 {
   "package": "deepcrawl-mcp",
   "server": "dist/index.js",
-  "passthrough": ["init", "scrape", "crawl", "map", "help", "--help", "-h", "--version", "-V"],
+  "passthrough": ["init", "scrape", "track", "crawl", "map", "help", "--help", "-h", "--version", "-V"],
   "provenance": {
     "repository": "https://github.com/Soflutionltd/deepcrawl",
     "workflow": ".github/workflows/release.yml"
