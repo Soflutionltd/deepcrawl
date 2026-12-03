@@ -169,6 +169,14 @@ impl Command {
     }
 }
 
+/// True when the first argument asks for the command line: a command, or the help or
+/// the version. Any other option starts the server, as it did before there were commands:
+/// an MCP client may add one of its own.
+pub fn is_asked(first: &std::ffi::OsStr) -> bool {
+    let first = first.to_string_lossy();
+    !first.starts_with('-') || ["-h", "--help", "-V", "--version"].contains(&first.as_ref())
+}
+
 /// Runs the command the program was started with. What cannot be understood ends the
 /// program here, with the usage.
 pub fn run() -> ExitCode {
@@ -316,6 +324,21 @@ mod tests {
         assert_eq!(map.max_urls, Some(50));
         assert_eq!(map.exclude_paths, Some(vec!["/blog/*".to_owned()]));
         assert_eq!(map.include_paths, None);
+    }
+
+    #[test]
+    fn an_option_that_is_not_ours_still_starts_the_server() {
+        use std::ffi::OsStr;
+
+        for asked in ["scrape", "init", "download", "--help", "-V"] {
+            assert!(is_asked(OsStr::new(asked)), "{asked}");
+        }
+        for left_to_the_server in ["--stdio", "-x", "--transport=stdio"] {
+            assert!(
+                !is_asked(OsStr::new(left_to_the_server)),
+                "{left_to_the_server}"
+            );
+        }
     }
 
     #[test]

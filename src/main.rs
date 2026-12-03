@@ -45,7 +45,7 @@ fn main() -> ExitCode {
     {
         return office::run_reader();
     }
-    if arguments.peek().is_some() {
+    if arguments.peek().is_some_and(|first| cli::is_asked(first)) {
         return cli::run();
     }
     match serve() {
