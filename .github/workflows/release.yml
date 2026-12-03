@@ -8,11 +8,8 @@
 # "latest", which is what `npx deepcrawl-mcp@latest` and every installation that updates
 # itself pick up.
 #
-# npm takes the publication from this workflow itself (trusted publishing, OIDC): no npm
-# token is kept in this repository. On npmjs.com each package, deepcrawl-mcp and every
-# deepcrawl-mcp-* one, names this repository and this file, release.yml, as its trusted
-# publisher, with "npm publish" among the allowed actions. Renaming this file breaks that
-# link, and the supervisor's check of where an update comes from (bin/update.json).
+# npm needs the NPM_TOKEN secret (an npm "Automation" granular token with publish rights
+# on deepcrawl-mcp and on the deepcrawl-mcp-* packages). Without it nothing is published.
 name: Release
 
 on:
@@ -66,6 +63,7 @@ jobs:
       id-token: write
     env:
       GH_TOKEN: ${{ github.token }}
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       V: ${{ needs.version.outputs.version }}
       NPM_TAG: ${{ needs.version.outputs.npm_tag }}
     steps:
@@ -75,17 +73,13 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
-      # Trusted publishing needs npm 11.5.1 or later: an older npm would ask for a token
-      # and fail on the first package with an error that does not say why.
-      - name: Stop with an npm too old for trusted publishing
+      - name: Stop without the npm token
         run: |
-          have=$(npm --version)
-          oldest=$(printf '%s\n' 11.5.1 "$have" | sort -V | head -n 1)
-          if [ "$oldest" != 11.5.1 ]; then
-            echo "::error::npm $have cannot publish without a token (11.5.1 or later is needed): deepcrawl-mcp $V was not published"
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::NPM_TOKEN is not set: deepcrawl-mcp $V was not published"
             exit 1
           fi
 

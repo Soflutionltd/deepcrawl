@@ -10,7 +10,7 @@ Since 2.0.0-beta.1 (2026-12-02):
 
 - **`trackChanges` left `deepcrawl_scrape`** for a tool of its own, `deepcrawl_track`: a call that still sends it is refused and told so.
 - New: Word, Excel and PowerPoint documents read as text, the `browser` parameter, the commands `scrape`, `track`, `crawl`, `map` and `init` from a terminal.
-- The supervisor checks where an update comes from before it uses it, and releases reach npm without an npm token.
+- The supervisor checks where an update comes from before it uses it.
 - Fixed: a cache entry lost when the same page was stored twice at once, a PDF whose text had no size limit, crawl and clone following a redirect out of what `robots.txt` or the path patterns allow, and a flaw of the SQLite embedded by the engine (RUSTSEC-2026-0459).
 - The sources of the embedded engine, Moli, are now in this repository (`third_party/`), not fetched from other repositories at build time.
 
@@ -22,7 +22,6 @@ Since 2.0.0-beta.1 (2026-12-02):
 - `deepcrawl_track` keeps its reading of a page as the reference on disk, so it is a tool of its own and is not announced as read-only, where `deepcrawl_scrape` is.
 - `deepcrawl_crawl` and `deepcrawl_map` obey `robots.txt` for the links they follow, keep to a part of a site with `includePaths`, `excludePaths` and `maxDepth`, and a crawl resumes from a cache on disk.
 - `browser` on the tools that read pages chooses whether a browser may be used: `"auto"` (the default), `"never"` for the plain request alone, faster and without starting a browser, or `"always"`, which is what `jsRender: true` asks.
-- Releases are published to npm by the release workflow itself (trusted publishing): the workflow no longer uses an npm token.
 - `DEEPCRAWL_PROXY` sends every engine through a proxy of yours, on the public internet only.
 - **From a terminal**, without an MCP client: `deepcrawl-mcp scrape`, `track`, `crawl` and `map` print what their tools return, and `deepcrawl-mcp init` declares the server in Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex, keeping a copy of each file as it was before. (Not yet on npm: added after the first build of this beta.)
 
