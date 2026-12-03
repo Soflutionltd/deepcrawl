@@ -515,6 +515,41 @@ impl Deepcrawl {
     pub async fn shutdown(&self) {
         self.ladder.shutdown().await;
     }
+
+    /// Runs one tool outside an MCP session, with the download budget of a tool call:
+    /// the text the tool returns, or as an error the text of its refusal.
+    pub async fn answer(&self, call: Call) -> Result<String, String> {
+        let result = Budget::new(self.limits)
+            .scope(async {
+                match call {
+                    Call::Scrape(request) => self.scrape(Parameters(request)).await,
+                    Call::Crawl(request) => self.crawl(Parameters(request)).await,
+                    Call::Map(request) => self.map(Parameters(request)).await,
+                }
+            })
+            .await;
+        let text = result
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if result.is_error == Some(true) {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    }
+}
+
+/// A tool asked for from the command line.
+pub enum Call {
+    Scrape(ScrapeRequest),
+    Crawl(CrawlToolRequest),
+    Map(MapRequest),
 }
 
 #[tool_router]

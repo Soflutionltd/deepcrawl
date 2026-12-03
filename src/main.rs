@@ -1,11 +1,13 @@
 //! deepcrawl: an MCP server that reads public web pages as markdown.
 //!
-//! One executable, three roles. Started plainly, it is the MCP server. Started by the
-//! server with [`fetch::moli::ENGINE_ARGUMENT`] first, it is the browser engine reading
-//! one page; with [`pdf::READER_ARGUMENT`], it reads one PDF from its input.
+//! One executable, four roles. Started plainly, it is the MCP server. Started with a
+//! command, it runs that command and ends: see [`cli`]. Started by the server with
+//! [`fetch::moli::ENGINE_ARGUMENT`] first, it is the browser engine reading one page;
+//! with [`pdf::READER_ARGUMENT`], it reads one PDF from its input.
 
 mod budget;
 mod cache;
+mod cli;
 mod clone;
 mod data;
 mod extract;
@@ -34,6 +36,9 @@ fn main() -> ExitCode {
     }
     if arguments.peek().map(|first| first.as_os_str()) == Some(OsStr::new(pdf::READER_ARGUMENT)) {
         return pdf::run_reader();
+    }
+    if arguments.peek().is_some() {
+        return cli::run();
     }
     match serve() {
         Ok(()) => ExitCode::SUCCESS,

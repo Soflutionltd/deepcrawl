@@ -324,3 +324,42 @@ fn engine_mode_only_reads_pages() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+/// Started with a command, the executable runs it and ends instead of serving.
+#[test]
+fn a_command_refuses_an_address_of_this_machine_like_the_tool_does() {
+    for command in ["scrape", "crawl", "map"] {
+        let run = Command::new(SERVER)
+            .args([command, "http://127.0.0.1:8080/"])
+            .env_remove("DEEPCRAWL_PROXY")
+            .output()
+            .expect("the command starts");
+        assert_eq!(run.status.code(), Some(1), "{command}");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.starts_with("Error:"), "{command}: {stderr}");
+        assert!(
+            run.stdout.is_empty(),
+            "{command}: something was written out"
+        );
+    }
+}
+
+#[test]
+fn the_command_line_says_its_version_and_refuses_what_it_does_not_know() {
+    let version = Command::new(SERVER)
+        .arg("--version")
+        .output()
+        .expect("the command starts");
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("deepcrawl-mcp {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let unknown = Command::new(SERVER)
+        .args(["download", "https://example.com"])
+        .output()
+        .expect("the command starts");
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(unknown.stdout.is_empty());
+}

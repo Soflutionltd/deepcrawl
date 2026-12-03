@@ -54,6 +54,18 @@ Node 18.17 or later is needed to start it; the server itself is the executable n
 
 Every tool describes its parameters to the agent; the server also sends instructions at connection on which tool to use when.
 
+## From a terminal
+
+The same executable reads a page or a site without an MCP client, and prints what the tool would return:
+
+```bash
+npx -y deepcrawl-mcp@latest scrape https://example.com
+npx -y deepcrawl-mcp@latest crawl https://example.com/docs --max-pages 10 --include-path "/docs/*"
+npx -y deepcrawl-mcp@latest map https://example.com --max-urls 100
+```
+
+`scrape`, `crawl` and `map` take the options of their tools (`--help` lists them), apply the same limits and read the same environment variables. A refusal is written to the error output and ends the command with status 1.
+
 ## What it will not do
 
 - **Reach your machine or your network.** Only `http` and `https` addresses on the public internet are read. A local or private address, a host name that resolves to one, and every redirect to one are refused. The browser engines send everything a page loads by itself through a local proxy of deepcrawl that applies the same rule. [SECURITY.md](SECURITY.md) says what this covers and what it does not.
