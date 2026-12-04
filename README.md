@@ -7,6 +7,7 @@
   <img src="https://img.shields.io/badge/tools-10-8b5cf6?style=flat-square" alt="10 tools" />
   <img src="https://img.shields.io/badge/price-free-06b6d4?style=flat-square" alt="free" />
   <img src="https://img.shields.io/badge/API_keys-none-06b6d4?style=flat-square" alt="no API keys" />
+  <a href="https://glama.ai/mcp/servers/Soflutionltd/deepcrawl"><img src="https://glama.ai/mcp/servers/Soflutionltd/deepcrawl/badges/score.svg" alt="Soflutionltd/deepcrawl MCP server on Glama"/></a>
 </p>
 
 <p align="center">
